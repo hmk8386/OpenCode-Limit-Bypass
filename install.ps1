@@ -7,7 +7,7 @@ function Die([string]$Msg) { Write-Host "  [X]  $Msg" -ForegroundColor Red; exit
 
 Write-Host ""
 Write-Host "  ==================================================="
-Write-Host "  Opencode Limit Bypass - Auto Setup"
+Write-Host "  Opencode Limit Bypass - Auto Install"
 Write-Host "  ==================================================="
 Write-Host ""
 
@@ -77,9 +77,9 @@ if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
 }
 
 Say "Installing opc-bypass..."
-& $Binary setup
+& $Binary install
 if ($LASTEXITCODE -ne 0) {
-    Die "built-in setup failed."
+    Die "built-in install failed."
 }
 
 function Find-OpencodeCli {
@@ -119,7 +119,7 @@ function Find-OpencodeDesktop {
 }
 
 Write-Host ""
-$openChoice = Read-Host "Open opencode-cli or opencode desktop after setup? (cli/desktop/skip)"
+$openChoice = Read-Host "Open opencode-cli or opencode desktop after install? (cli/desktop/skip)"
 switch ($openChoice.Trim().ToLower()) {
     "cli" {
         $cli = Find-OpencodeCli
@@ -151,6 +151,6 @@ if ($closeChoice.Trim().ToLower() -in @("y", "yes")) {
 }
 
 Write-Host ""
-Write-Host "  Auto setup complete."
+Write-Host "  Auto install complete."
 Write-Host "  Open a NEW terminal window and run:  opc-bypass"
 Write-Host ""

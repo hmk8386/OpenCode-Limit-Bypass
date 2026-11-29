@@ -5,6 +5,6 @@ param(
 $ErrorActionPreference = "Stop"
 cargo build --release
 if ($Setup) {
-    & ".\target\release\opencode-unlimited-hop.exe" setup
+    & ".\target\release\opc-bypass.exe" install
 }
-Write-Host "Build complete: .\target\release\opencode-unlimited-hop.exe"
+Write-Host "Build complete: .\target\release\opc-bypass.exe"

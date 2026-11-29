@@ -4,9 +4,8 @@ Original project: https://github.com/ShadowySphinX/Opencode-Unlimited-Limit-Bypa
 
 Manual Cloudflare WARP `/64` identity rotation for OpenCode.
 
-This is a Rust port of the `opc-bypass` tool from the Python project.
-It rotates the active WARP IPv6 `/64` block, pauses the keeper while rotating,
-and clears OpenCode client-side rate-limit lockouts.
+This is a Rust port of the `opencode-unlimited-hop` tool from the Python project.
+It rotates the active WARP IPv6 `/64` block and clears OpenCode client-side rate-limit lockouts.
 
 ## Build
 
@@ -20,24 +19,36 @@ The binary is created at:
 target/release/opc-bypass.exe
 ```
 
-## Auto setup
+## Auto install
 
-Run the auto setup script (builds, installs Cloudflare WARP if needed, installs the hop tool):
+Run the auto install script (builds, installs Cloudflare WARP if needed, installs the hop tool):
 
 ```powershell
-.\setup.ps1
+.\install.ps1
 ```
 
 Or:
 
 ```bat
-setup.bat
+install.bat
 ```
 
-The script also runs the built-in setup:
+The script also runs the built-in install:
 
 ```powershell
-.\target\release\opc-bypass.exe setup
+.\target\release\opc-bypass.exe install
+```
+
+To uninstall, run:
+
+```powershell
+.\uninstall.ps1
+```
+
+Or:
+
+```bat
+uninstall.bat
 ```
 
 This will:
@@ -46,7 +57,7 @@ This will:
 - Copy the binary to `%LOCALAPPDATA%\opencode-unlimited\bin\opc-bypass.exe`
 - Add that directory to the user `PATH`
 
-Open a new terminal after setup.
+Open a new terminal after install.
 
 ## Usage
 

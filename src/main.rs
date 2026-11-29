@@ -769,7 +769,7 @@ fn hop_once(warp_bin: &str, avoid_raw: &[String], previous: &str) -> Option<Stri
     None
 }
 
-fn setup() -> i32 {
+fn install() -> i32 {
     ensure_dirs();
     // Copy current executable to bin dir
     let current_exe = match env::current_exe() {
@@ -815,7 +815,40 @@ fn setup() -> i32 {
             return 1;
         }
     }
-    println!("Setup complete. Open a new terminal and run: opc-bypass");
+    println!("Install complete. Open a new terminal and run: opc-bypass");
+    0
+}
+
+fn uninstall() -> i32 {
+    #[cfg(windows)]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
+            let current_path: String = env_key.get_value("Path").unwrap_or_default();
+            let target_str = bin_dir().to_string_lossy().to_string();
+            let new_parts: Vec<&str> = current_path
+                .split(';')
+                .filter(|p| !p.is_empty())
+                .filter(|p| p.trim_end_matches('\\').to_lowercase() != target_str.trim_end_matches('\\').to_lowercase())
+                .collect();
+            let new_path = new_parts.join(";");
+            if let Err(e) = env_key.set_value("Path", &new_path) {
+                eprintln!("Failed to update PATH: {}", e);
+            } else {
+                println!("Removed {} from user PATH.", target_str);
+            }
+        }
+    }
+    let dir = dest_dir();
+    // Best-effort removal; running binary may lock the exe.
+    let _ = fs::remove_dir_all(&dir);
+    if dir.exists() {
+        eprintln!("Could not fully remove {}. Close any running opc-bypass and delete it manually.", dir.display());
+        return 1;
+    }
+    println!("Uninstall complete.");
     0
 }
 
@@ -845,12 +878,15 @@ fn open_warp_gui() {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() > 1 && (args[1] == "setup" || args[1] == "--setup" || args[1] == "install") {
-        std::process::exit(setup());
+    if args.len() > 1 && (args[1] == "install" || args[1] == "--install" || args[1] == "setup" || args[1] == "--setup") {
+        std::process::exit(install());
+    }
+    if args.len() > 1 && (args[1] == "uninstall" || args[1] == "--uninstall") {
+        std::process::exit(uninstall());
     }
     if args.len() > 1 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
         println!("opc-bypass: manually rotate the Cloudflare WARP /64 identity.");
-        println!("Usage: opc-bypass [setup]");
+        println!("Usage: opc-bypass [install|uninstall]");
         std::process::exit(0);
     }
 
@@ -876,7 +912,7 @@ fn main() {
 
     let avoid_raw = read_guard_blacklist();
 
-    println!("-- rotating (keeper paused) --");
+    println!("-- rotating --");
     write_pause("zen-hop", 300);
 
     let new_v6 = hop_once(&warp_bin, &avoid_raw, &old_display);
