@@ -5,6 +5,43 @@ function Ok([string]$Msg) { Write-Host "  [OK] $Msg" -ForegroundColor Green }
 function Warn([string]$Msg) { Write-Host "  [!]  $Msg" -ForegroundColor Yellow }
 function Die([string]$Msg) { Write-Host "  [X]  $Msg" -ForegroundColor Red; exit 1 }
 
+function Normalize-PathEntry([string]$Entry) {
+    return $Entry.Trim().Trim('"').Replace('/', '\').TrimEnd('\').ToLower()
+}
+
+function Ensure-OpcBypassInPath {
+    $BinDir = Join-Path $env:LOCALAPPDATA "opencode-unlimited\bin"
+    $target = Normalize-PathEntry $BinDir
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @()
+    if ($userPath) {
+        $entries = @($userPath -split ';' | Where-Object { $_.Trim() -ne '' })
+    }
+    $found = $false
+    foreach ($entry in $entries) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($entry)
+        if ((Normalize-PathEntry $expanded) -eq $target) { $found = $true }
+    }
+    if ($found) {
+        Ok "$BinDir already in user PATH."
+    } else {
+        $newPath = if ($userPath) { "$BinDir;$userPath" } else { $BinDir }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        Say "Added $BinDir to user PATH."
+    }
+    $sessionFound = $false
+    foreach ($entry in ($env:PATH -split ';')) {
+        if ($entry -and (Normalize-PathEntry ([Environment]::ExpandEnvironmentVariables($entry))) -eq $target) { $sessionFound = $true }
+    }
+    if (-not $sessionFound) { $env:PATH = "$BinDir;$env:PATH" }
+    $checkPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $checkFound = $false
+    foreach ($entry in ($checkPath -split ';')) {
+        if ($entry -and (Normalize-PathEntry ([Environment]::ExpandEnvironmentVariables($entry))) -eq $target) { $checkFound = $true }
+    }
+    if (-not $checkFound) { Warn "$BinDir still not in user PATH." }
+}
+
 Write-Host ""
 Write-Host "  ==================================================="
 Write-Host "  Opencode Limit Bypass - Auto Install"
@@ -81,6 +118,7 @@ Say "Installing opc-bypass..."
 if ($LASTEXITCODE -ne 0) {
     Die "built-in install failed."
 }
+Ensure-OpcBypassInPath
 
 function Find-OpencodeCli {
     $candidates = @(

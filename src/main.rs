@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +13,7 @@ use std::os::windows::process::CommandExt;
 
 const BRAND: &str = "opencode-unlimited";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
 const ENDPOINTS: [&str; 4] = [
     "https://opencode.ai/cdn-cgi/trace",
@@ -74,6 +76,9 @@ fn pause_file() -> PathBuf {
 fn egress_config_file() -> PathBuf {
     lane_dir().join("egress_mode.json")
 }
+fn opencode_client_file() -> PathBuf {
+    dest_dir().join("opencode_client.json")
+}
 
 fn ensure_dirs() {
     for d in [dest_dir(), scripts_dir(), bin_dir(), guard_dir(), lane_dir()] {
@@ -119,6 +124,66 @@ fn find_executable(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn find_on_path(name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let (code, out, _) = run_cmd("where.exe", &[name]);
+        if code == 0 {
+            for line in out.lines() {
+                let p = line.trim();
+                if !p.is_empty() && Path::new(p).is_file() {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_newest_named_file(
+    dir: &Path,
+    file_name: &str,
+    depth: usize,
+    max_depth: usize,
+    best: &mut Option<(SystemTime, PathBuf)>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_newest_named_file(&path, file_name, depth + 1, max_depth, best);
+        } else if path
+            .file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(file_name))
+            .unwrap_or(false)
+        {
+            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            let replace = match best {
+                Some((best_time, _)) => modified > *best_time,
+                None => true,
+            };
+            if replace {
+                *best = Some((modified, path));
+            }
+        }
+    }
+}
+
+fn find_newest_named_file(root: &Path, file_name: &str, max_depth: usize) -> Option<String> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut best = None;
+    collect_newest_named_file(root, file_name, 0, max_depth, &mut best);
+    best.map(|(_, path)| path.to_string_lossy().to_string())
 }
 
 fn find_warp_cli() -> Option<String> {
@@ -389,7 +454,124 @@ fn find_curl() -> Option<String> {
     if let Some(p) = find_executable("curl") {
         return Some(p);
     }
+    let winget_links = data_root()
+        .join("Microsoft")
+        .join("WinGet")
+        .join("Links")
+        .join("curl.exe");
+    if winget_links.is_file() {
+        return Some(winget_links.to_string_lossy().to_string());
+    }
+    let packages_root = data_root().join("Microsoft").join("WinGet").join("Packages");
+    if let Ok(entries) = fs::read_dir(&packages_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_curl_package = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase().starts_with("curl.curl"))
+                .unwrap_or(false);
+            if is_curl_package {
+                if let Some(found) = find_newest_named_file(&path, "curl.exe", 4) {
+                    return Some(found);
+                }
+            }
+        }
+    }
     None
+}
+
+fn prompt_yes_no(question: &str) -> bool {
+    print!("{} [y/n] ", question);
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+fn run_inherited(program: &str, args: &[&str]) -> bool {
+    match Command::new(program).args(args).status() {
+        Ok(status) => status.success(),
+        Err(e) => {
+            eprintln!("Failed to run {}: {}", program, e);
+            false
+        }
+    }
+}
+
+fn install_package_with_winget(package_id: &str) -> bool {
+    if find_on_path("winget.exe").is_none() && find_on_path("winget").is_none() {
+        eprintln!("winget not found; install {} manually.", package_id);
+        return false;
+    }
+    println!("Installing {} with winget...", package_id);
+    run_inherited(
+        "winget",
+        &[
+            "install",
+            "--id",
+            package_id,
+            "-e",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ],
+    )
+}
+
+fn ensure_dependencies() -> Option<String> {
+    let mut warp_bin = find_warp_cli();
+    let mut curl_bin = find_curl();
+    if warp_bin.is_some() && curl_bin.is_some() {
+        return warp_bin;
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    if warp_bin.is_none() {
+        missing.push("Cloudflare WARP (warp-cli.exe)");
+    }
+    if curl_bin.is_none() {
+        missing.push("curl (curl.exe)");
+    }
+    println!("Missing dependencies: {}", missing.join(", "));
+    if !prompt_yes_no("Install missing dependencies now?") {
+        eprintln!(
+            "Cannot continue without: {}. Install them manually, then run opc-bypass again.",
+            missing.join(", ")
+        );
+        return None;
+    }
+    if warp_bin.is_none() {
+        let _ = install_package_with_winget("Cloudflare.Warp");
+        for _ in 0..15 {
+            if let Some(found) = find_warp_cli() {
+                warp_bin = Some(found);
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        if warp_bin.is_none() {
+            eprintln!("Cloudflare WARP still not found. Install it manually from https://1.1.1.1/ and run opc-bypass again.");
+        }
+    }
+    if curl_bin.is_none() {
+        let _ = install_package_with_winget("cURL.cURL");
+        for _ in 0..10 {
+            if let Some(found) = find_curl() {
+                curl_bin = Some(found);
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        if curl_bin.is_none() {
+            eprintln!("curl still not found after install. Open a new terminal and run opc-bypass again.");
+        }
+    }
+    if warp_bin.is_none() || curl_bin.is_none() {
+        return None;
+    }
+    println!("Dependencies ready; continuing.");
+    warp_bin
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
@@ -769,9 +951,171 @@ fn hop_once(warp_bin: &str, avoid_raw: &[String], previous: &str) -> Option<Stri
     None
 }
 
+fn normalize_path_entry(entry: &str) -> String {
+    let mut expanded = entry.trim().trim_matches('"').replace('/', "\\");
+    for name in ["LOCALAPPDATA", "USERPROFILE", "APPDATA"] {
+        if let Ok(value) = env::var(name) {
+            expanded = expanded.replace(&format!("%{}%", name), &value);
+        }
+    }
+    expanded.trim_end_matches('\\').to_lowercase()
+}
+
+fn read_user_path() -> String {
+    let mut value = String::new();
+    #[cfg(windows)]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ) {
+            value = env_key.get_value("Path").unwrap_or_default();
+        }
+    }
+    value
+}
+
+fn write_user_path(new_path: &String) -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
+            return env_key.set_value("Path", new_path).is_ok();
+        }
+    }
+    false
+}
+
+fn user_path_contains(dir: &Path) -> bool {
+    let target = normalize_path_entry(&dir.to_string_lossy());
+    read_user_path()
+        .split(';')
+        .any(|entry| normalize_path_entry(entry) == target)
+}
+
+fn process_path_contains(dir: &str) -> bool {
+    let target = normalize_path_entry(dir);
+    env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .any(|entry| normalize_path_entry(entry) == target)
+}
+
+fn prepend_to_process_path(dir: &str) {
+    if process_path_contains(dir) {
+        return;
+    }
+    let current = env::var("PATH").unwrap_or_default();
+    let new_path = if current.is_empty() {
+        dir.to_string()
+    } else {
+        format!("{};{}", dir, current)
+    };
+    env::set_var("PATH", new_path);
+}
+
+fn remove_from_process_path(dir: &str) {
+    let target = normalize_path_entry(dir);
+    let current = env::var("PATH").unwrap_or_default();
+    let kept: Vec<&str> = current
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty() && normalize_path_entry(entry) != target)
+        .collect();
+    env::set_var("PATH", kept.join(";"));
+}
+
+fn ensure_dir_in_user_path(dir: &Path) -> bool {
+    let dir_str = dir.to_string_lossy().to_string();
+    if user_path_contains(dir) {
+        println!("User PATH already contains {}.", dir_str);
+        prepend_to_process_path(&dir_str);
+        return true;
+    }
+    let current_path = read_user_path();
+    let new_path = if current_path.trim().is_empty() {
+        dir_str.clone()
+    } else {
+        format!("{};{}", dir_str, current_path)
+    };
+    if !write_user_path(&new_path) {
+        eprintln!("Failed to update user PATH.");
+        return false;
+    }
+    println!("Added {} to user PATH.", dir_str);
+    prepend_to_process_path(&dir_str);
+    user_path_contains(dir)
+}
+
+fn ensure_bin_dir_in_user_path() -> bool {
+    ensure_dir_in_user_path(&bin_dir())
+}
+
+fn remove_dir_from_user_path(dir: &Path) -> bool {
+    let dir_str = dir.to_string_lossy().to_string();
+    let target = normalize_path_entry(&dir_str);
+    let current_path = read_user_path();
+    let entries: Vec<&str> = current_path
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty())
+        .collect();
+    if !entries
+        .iter()
+        .any(|entry| normalize_path_entry(entry) == target)
+    {
+        println!("User PATH does not contain {}.", dir_str);
+        remove_from_process_path(&dir_str);
+        return true;
+    }
+    let kept: Vec<&str> = entries
+        .into_iter()
+        .filter(|entry| normalize_path_entry(entry) != target)
+        .collect();
+    if !write_user_path(&kept.join(";")) {
+        eprintln!("Failed to update user PATH.");
+        return false;
+    }
+    println!("Removed {} from user PATH.", dir_str);
+    remove_from_process_path(&dir_str);
+    !user_path_contains(dir)
+}
+
+fn remove_bin_dir_from_user_path() -> bool {
+    remove_dir_from_user_path(&bin_dir())
+}
+
+fn ensure_opc_bypass_in_path() {
+    #[cfg(windows)]
+    {
+        let current_exe = match env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if let Some(dir) = current_exe.parent() {
+            if user_path_contains(dir) {
+                return;
+            }
+        }
+        ensure_dirs();
+        let target = bin_dir().join("opc-bypass.exe");
+        let mut dir_to_add = bin_dir();
+        if current_exe != target {
+            if let Err(e) = fs::copy(&current_exe, &target) {
+                eprintln!("Could not copy opc-bypass to {}: {}", target.display(), e);
+                if let Some(dir) = current_exe.parent() {
+                    dir_to_add = dir.to_path_buf();
+                }
+            }
+        }
+        if ensure_dir_in_user_path(&dir_to_add) {
+            println!("Open a new terminal to run opc-bypass from any directory.");
+        }
+    }
+}
+
 fn install() -> i32 {
     ensure_dirs();
-    // Copy current executable to bin dir
     let current_exe = match env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -786,32 +1130,9 @@ fn install() -> i32 {
             return 1;
         }
     }
-    // Update user PATH on Windows
     #[cfg(windows)]
     {
-        use winreg::enums::*;
-        use winreg::RegKey;
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
-            let current_path: String = env_key.get_value("Path").unwrap_or_default();
-            let target_str = bin_dir().to_string_lossy().to_string();
-            let parts: Vec<&str> = current_path.split(';').filter(|p| !p.is_empty()).collect();
-            if !parts.iter().any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(target_str.trim_end_matches('\\'))) {
-                let new_path = if current_path.is_empty() {
-                    target_str.clone()
-                } else {
-                    format!("{};{}", target_str, current_path)
-                };
-                if let Err(e) = env_key.set_value("Path", &new_path) {
-                    eprintln!("Failed to update PATH: {}", e);
-                    return 1;
-                }
-                println!("Added {} to user PATH.", target_str);
-            } else {
-                println!("User PATH already contains {}.", target_str);
-            }
-        } else {
-            eprintln!("Could not open registry Environment key.");
+        if !ensure_bin_dir_in_user_path() {
             return 1;
         }
     }
@@ -822,27 +1143,9 @@ fn install() -> i32 {
 fn uninstall() -> i32 {
     #[cfg(windows)]
     {
-        use winreg::enums::*;
-        use winreg::RegKey;
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
-            let current_path: String = env_key.get_value("Path").unwrap_or_default();
-            let target_str = bin_dir().to_string_lossy().to_string();
-            let new_parts: Vec<&str> = current_path
-                .split(';')
-                .filter(|p| !p.is_empty())
-                .filter(|p| p.trim_end_matches('\\').to_lowercase() != target_str.trim_end_matches('\\').to_lowercase())
-                .collect();
-            let new_path = new_parts.join(";");
-            if let Err(e) = env_key.set_value("Path", &new_path) {
-                eprintln!("Failed to update PATH: {}", e);
-            } else {
-                println!("Removed {} from user PATH.", target_str);
-            }
-        }
+        let _ = remove_bin_dir_from_user_path();
     }
     let dir = dest_dir();
-    // Best-effort removal; running binary may lock the exe.
     let _ = fs::remove_dir_all(&dir);
     if dir.exists() {
         eprintln!("Could not fully remove {}. Close any running opc-bypass and delete it manually.", dir.display());
@@ -852,9 +1155,333 @@ fn uninstall() -> i32 {
     0
 }
 
+struct OpencodeRunState {
+    desktop_running: bool,
+    cli_running: bool,
+    desktop_path: Option<String>,
+    cli_path: Option<String>,
+}
+
+fn classify_opencode_process(name: &str, exe_path: &str) -> Option<&'static str> {
+    let file_name = if exe_path.trim().is_empty() {
+        name.to_string()
+    } else {
+        Path::new(exe_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.to_string())
+    };
+    let lower_name = file_name.to_lowercase();
+    if lower_name == "opencode-cli.exe" {
+        return Some("cli");
+    }
+    if lower_name == "opencode-pty.exe" {
+        return None;
+    }
+    let lower_path = exe_path.to_lowercase().replace('/', "\\");
+    if lower_path.contains("ai.opencode.desktop") {
+        return Some("desktop");
+    }
+    if lower_path.contains(".opencode\\bin") || lower_path.contains(".bun\\bin") {
+        return Some("cli");
+    }
+    if lower_path.contains("programs\\opencode\\")
+        || lower_path.contains("program files\\opencode\\")
+        || lower_path.contains("program files (x86)\\opencode\\")
+    {
+        return Some("desktop");
+    }
+    if file_name == "OpenCode.exe" {
+        return Some("desktop");
+    }
+    if lower_name == "opencode.exe" {
+        return Some("cli");
+    }
+    None
+}
+
+fn running_opencode_process_infos() -> Vec<(String, String)> {
+    let script = "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'OpenCode.exe' -or $_.Name -eq 'opencode-cli.exe' -or $_.Name -eq 'opencode.exe' } | Select-Object Name, ExecutablePath | ConvertTo-Json -Compress";
+    let (code, stdout, _) = run_cmd("powershell.exe", &["-NoProfile", "-Command", script]);
+    if code != 0 {
+        return Vec::new();
+    }
+    let text = stdout.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let items = match value {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    let mut infos = Vec::new();
+    for item in items {
+        let name = item
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let exe_path = item
+            .get("ExecutablePath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !name.is_empty() {
+            infos.push((name, exe_path));
+        }
+    }
+    infos
+}
+
+fn tasklist_process_names() -> Vec<String> {
+    let (_, out, _) = run_cmd("tasklist", &["/FO", "CSV", "/NH"]);
+    let mut names = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim().trim_start_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = trimmed.split(',').next().unwrap_or("").trim_end_matches('"');
+        if !name.is_empty() {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+fn detect_opencode_client() -> OpencodeRunState {
+    let mut state = OpencodeRunState {
+        desktop_running: false,
+        cli_running: false,
+        desktop_path: None,
+        cli_path: None,
+    };
+    let infos = running_opencode_process_infos();
+    if infos.is_empty() {
+        let names = tasklist_process_names();
+        state.desktop_running = names.iter().any(|n| n == "OpenCode.exe");
+        state.cli_running = names
+            .iter()
+            .any(|n| n == "opencode-cli.exe" || n == "opencode.exe");
+        return state;
+    }
+    for (name, exe_path) in infos {
+        match classify_opencode_process(&name, &exe_path) {
+            Some("desktop") => {
+                state.desktop_running = true;
+                if state.desktop_path.is_none()
+                    && !exe_path.is_empty()
+                    && Path::new(&exe_path).is_file()
+                {
+                    state.desktop_path = Some(exe_path);
+                }
+            }
+            Some("cli") => {
+                state.cli_running = true;
+                if state.cli_path.is_none()
+                    && !exe_path.is_empty()
+                    && Path::new(&exe_path).is_file()
+                {
+                    state.cli_path = Some(exe_path);
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+fn decide_opencode_client_mode(desktop_running: bool, cli_running: bool) -> &'static str {
+    if desktop_running {
+        "desktop"
+    } else if cli_running {
+        "cli"
+    } else {
+        "none"
+    }
+}
+
+fn save_opencode_client(
+    mode: &str,
+    exe_path: Option<&str>,
+    desktop_running: bool,
+    cli_running: bool,
+) {
+    ensure_dirs();
+    let payload = serde_json::json!({
+        "mode": mode,
+        "executable": exe_path.unwrap_or(""),
+        "desktop_running": desktop_running,
+        "cli_running": cli_running,
+        "updated_at": now_unix()
+    });
+    let _ = fs::write(
+        opencode_client_file(),
+        serde_json::to_string(&payload).unwrap_or_default(),
+    );
+}
+
+fn saved_opencode_executable(mode: &str) -> Option<String> {
+    let text = fs::read_to_string(opencode_client_file()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    if value.get("mode").and_then(|v| v.as_str()) != Some(mode) {
+        return None;
+    }
+    let exe = value
+        .get("executable")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !exe.is_empty() && Path::new(&exe).is_file() {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+fn find_desktop_exe() -> Option<String> {
+    let local = data_root();
+    let candidates = [
+        local
+            .join("Programs")
+            .join("ai.opencode.desktop")
+            .join("OpenCode.exe"),
+        local.join("Programs").join("OpenCode").join("OpenCode.exe"),
+        local.join("OpenCode").join("OpenCode.exe"),
+        PathBuf::from(r"C:\Program Files\OpenCode\OpenCode.exe"),
+        PathBuf::from(r"C:\Program Files\ai.opencode.desktop\OpenCode.exe"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    find_on_path("OpenCode.exe")
+}
+
+fn find_cli_exe() -> Option<String> {
+    let appdata = env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dirs_home().join("AppData").join("Roaming"));
+    let desktop_cli_root = appdata.join("ai.opencode.desktop").join("cli");
+    if let Some(found) = find_newest_named_file(&desktop_cli_root, "opencode-cli.exe", 4) {
+        return Some(found);
+    }
+    let local = data_root();
+    let home = dirs_home();
+    let candidates = [
+        local
+            .join("Programs")
+            .join("ai.opencode.desktop")
+            .join("resources")
+            .join("opencode-cli.exe"),
+        home.join(".opencode").join("bin").join("opencode.exe"),
+        local.join("opencode").join("opencode.exe"),
+        home.join(".bun").join("bin").join("opencode.exe"),
+        appdata.join("npm").join("opencode.cmd"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    find_on_path("opencode.exe")
+        .or_else(|| find_on_path("opencode.cmd"))
+        .or_else(|| find_on_path("opencode-cli.exe"))
+        .or_else(|| find_on_path("opencode"))
+}
+
+fn resolve_opencode_executable(mode: &str, state: &OpencodeRunState) -> Option<String> {
+    match mode {
+        "desktop" => state
+            .desktop_path
+            .clone()
+            .filter(|p| Path::new(p.as_str()).is_file())
+            .or_else(find_desktop_exe)
+            .or_else(|| saved_opencode_executable("desktop")),
+        "cli" => state
+            .cli_path
+            .clone()
+            .filter(|p| Path::new(p.as_str()).is_file())
+            .or_else(find_cli_exe)
+            .or_else(|| saved_opencode_executable("cli")),
+        _ => None,
+    }
+}
+
 fn kill_opencode_processes() {
-    for name in ["opencode-cli.exe", "OpenCode.exe"] {
+    for name in ["OpenCode.exe", "opencode-cli.exe", "opencode.exe"] {
         let _ = run_cmd("taskkill", &["/F", "/IM", name]);
+    }
+}
+
+fn wait_opencode_stopped() {
+    let targets = ["opencode.exe", "opencode-cli.exe"];
+    for _ in 0..10 {
+        let names = tasklist_process_names();
+        let still_running = names
+            .iter()
+            .any(|n| targets.contains(&n.to_lowercase().as_str()));
+        if !still_running {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!("Warning: OpenCode processes may still be running.");
+}
+
+fn reopen_opencode_client(mode: &str, exe_path: Option<String>) {
+    let exe = match exe_path {
+        Some(p) if Path::new(&p).is_file() => p,
+        _ => {
+            eprintln!("Could not find the {} executable to reopen.", mode);
+            return;
+        }
+    };
+    if mode == "desktop" {
+        println!("Reopening OpenCode Desktop: {}", exe);
+        let mut cmd = Command::new(&exe);
+        if let Ok(cwd) = env::current_dir() {
+            cmd.current_dir(cwd);
+        }
+        match cmd.spawn() {
+            Ok(_) => {}
+            Err(e) => eprintln!("Failed to reopen OpenCode Desktop: {}", e),
+        }
+        return;
+    }
+    if mode == "cli" {
+        println!("Reopening OpenCode CLI: {}", exe);
+        let cwd = env::current_dir().unwrap_or_else(|_| dirs_home());
+        let lower_exe = exe.to_lowercase();
+        let mut cmd = if lower_exe.ends_with(".cmd") || lower_exe.ends_with(".bat") {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/c",
+                "start",
+                "",
+                "/D",
+                &cwd.to_string_lossy(),
+                &exe,
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(&cwd);
+            #[cfg(windows)]
+            {
+                cmd.creation_flags(CREATE_NEW_CONSOLE);
+            }
+            cmd
+        };
+        match cmd.spawn() {
+            Ok(_) => {}
+            Err(e) => eprintln!("Failed to reopen OpenCode CLI: {}", e),
+        }
     }
 }
 
@@ -876,6 +1503,28 @@ fn open_warp_gui() {
     }
 }
 
+fn disconnect_warp() -> i32 {
+    let warp_bin = match find_warp_cli() {
+        Some(w) => w,
+        None => {
+            eprintln!("warp-cli.exe not found; Cloudflare WARP does not appear to be installed.");
+            return 1;
+        }
+    };
+    let (code, _) = warp_run(&warp_bin, &["disconnect"]);
+    if code != 0 {
+        eprintln!("Failed to disconnect Cloudflare WARP.");
+        return 1;
+    }
+    let (connected, _) = warp_status(&warp_bin);
+    if connected {
+        eprintln!("Cloudflare WARP is still connected.");
+        return 1;
+    }
+    println!("Cloudflare WARP disconnected.");
+    0
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() > 1 && (args[1] == "install" || args[1] == "--install" || args[1] == "setup" || args[1] == "--setup") {
@@ -884,23 +1533,51 @@ fn main() {
     if args.len() > 1 && (args[1] == "uninstall" || args[1] == "--uninstall") {
         std::process::exit(uninstall());
     }
+    if args.len() > 1 && (args[1] == "disconnect" || args[1] == "--disconnect" || args[1] == "off") {
+        std::process::exit(disconnect_warp());
+    }
     if args.len() > 1 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
         println!("opc-bypass: manually rotate the Cloudflare WARP /64 identity.");
-        println!("Usage: opc-bypass [install|uninstall]");
+        println!("Usage: opc-bypass [install|uninstall|disconnect]");
+        println!("Run \"opc-bypass disconnect\" to turn Cloudflare WARP off without hunting through hidden icons.");
+        println!("Checks for warp-cli.exe and curl.exe and offers to install missing ones with winget.");
+        println!("Closes a running OpenCode client before rotating, then reopens it. Desktop takes priority when both Desktop and CLI are running.");
         std::process::exit(0);
     }
 
-    // Open the Cloudflare WARP (1.1.1.1) window, like the original flow.
+    let warp_bin = match ensure_dependencies() {
+        Some(w) => w,
+        None => std::process::exit(1),
+    };
+
+    ensure_opc_bypass_in_path();
+
     open_warp_gui();
 
-    // main hop
-    let warp_bin = match find_warp_cli() {
-        Some(w) => w,
-        None => {
-            eprintln!("warp-cli.exe not found");
-            std::process::exit(1);
+    let run_state = detect_opencode_client();
+    let client_mode =
+        decide_opencode_client_mode(run_state.desktop_running, run_state.cli_running).to_string();
+    let client_exe = resolve_opencode_executable(&client_mode, &run_state);
+    if client_mode != "none" {
+        if run_state.desktop_running && run_state.cli_running {
+            println!("Detected OpenCode Desktop and CLI running; using Desktop.");
+        } else if run_state.desktop_running {
+            println!("Detected OpenCode Desktop running.");
+        } else {
+            println!("Detected OpenCode CLI running.");
         }
-    };
+        save_opencode_client(
+            &client_mode,
+            client_exe.as_deref(),
+            run_state.desktop_running,
+            run_state.cli_running,
+        );
+        println!("Closing OpenCode ({}) before rotation...", client_mode);
+        kill_opencode_processes();
+        wait_opencode_stopped();
+    } else {
+        println!("No running OpenCode client detected; nothing to close or reopen.");
+    }
 
     let old_v6 = get_public_v6(&read_scope());
     let old_display = if old_v6.is_empty() {
@@ -919,33 +1596,128 @@ fn main() {
 
     remove_pause();
 
-    if new_v6.is_none() {
-        println!("-- rotation failed; the keeper will keep the tunnel alive and retry --");
-        std::process::exit(1);
-    }
-    let new_v6 = new_v6.unwrap();
-
-    // Best-effort: stop OpenCode processes so the client-side lockout can be
-    // cleared without a locked database. (Requested feature; not exercised in
-    // automated tests.)
-    let _ = kill_opencode_processes();
-
-    let _ = clear_opencode_free_limit();
-
-    println!("new /64: {}", new_v6);
-    let old_prefix = normalize_prefix(&old_display);
-    let new_prefix = normalize_prefix(&new_v6);
-    if let (Some(op), Some(np)) = (old_prefix, new_prefix) {
-        if np != op {
-            println!("new /64 prefix accepted; re-send your message.");
-            std::process::exit(0);
+    let mut exit_code = 0;
+    match new_v6 {
+        None => {
+            println!("-- rotation failed; the keeper will keep the tunnel alive and retry --");
+            exit_code = 1;
+        }
+        Some(new_v6) => {
+            let cleared = clear_opencode_free_limit();
+            if cleared > 0 {
+                println!("Cleared {} OpenCode free-limit row(s).", cleared);
+            }
+            println!("new /64: {}", new_v6);
+            let old_prefix = normalize_prefix(&old_display);
+            let new_prefix = normalize_prefix(&new_v6);
+            let prefix_accepted = match (old_prefix, new_prefix) {
+                (Some(op), Some(np)) => np != op,
+                _ => false,
+            };
+            if prefix_accepted {
+                println!("new /64 prefix accepted; re-send your message.");
+            } else if new_v6 != old_display {
+                println!("new address accepted; re-send your message.");
+            } else {
+                println!("Cloudflare returned the same /64 block; run the command again.");
+                exit_code = 1;
+            }
         }
     }
-    if new_v6 != old_display {
-        println!("new address accepted; re-send your message.");
-        std::process::exit(0);
+
+    if client_mode != "none" {
+        reopen_opencode_client(&client_mode, client_exe);
     }
 
-    println!("Cloudflare returned the same /64 block; run the command again.");
-    std::process::exit(1);
+    let (warp_connected, _) = warp_status(&warp_bin);
+    if warp_connected {
+        println!("Cloudflare WARP is still connected.");
+        println!("To turn it off later, run: opc-bypass disconnect");
+        println!("Or click the ^ icon at the bottom-right of the taskbar (Show hidden icons), then open Cloudflare WARP there.");
+    }
+
+    std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_wins_when_both_running() {
+        assert_eq!(decide_opencode_client_mode(true, true), "desktop");
+        assert_eq!(decide_opencode_client_mode(true, false), "desktop");
+        assert_eq!(decide_opencode_client_mode(false, true), "cli");
+        assert_eq!(decide_opencode_client_mode(false, false), "none");
+    }
+
+    #[test]
+    fn bundled_cli_classifies_as_cli() {
+        assert_eq!(
+            classify_opencode_process(
+                "opencode-cli.exe",
+                r"C:\Users\MK\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe"
+            ),
+            Some("cli")
+        );
+    }
+
+    #[test]
+    fn desktop_exe_classifies_as_desktop() {
+        assert_eq!(
+            classify_opencode_process(
+                "OpenCode.exe",
+                r"C:\Users\MK\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe"
+            ),
+            Some("desktop")
+        );
+        assert_eq!(
+            classify_opencode_process("OpenCode.exe", r"C:\Tools\OpenCode.exe"),
+            Some("desktop")
+        );
+    }
+
+    #[test]
+    fn standalone_cli_classifies_as_cli() {
+        assert_eq!(
+            classify_opencode_process(
+                "opencode.exe",
+                r"C:\Users\MK\.opencode\bin\opencode.exe"
+            ),
+            Some("cli")
+        );
+        assert_eq!(
+            classify_opencode_process("opencode.exe", r"C:\Tools\opencode.exe"),
+            Some("cli")
+        );
+    }
+
+    #[test]
+    fn pty_helper_is_ignored() {
+        assert_eq!(
+            classify_opencode_process(
+                "opencode-pty.exe",
+                r"C:\Users\MK\.cache\opencode\bin\opencode-pty.exe"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn path_entry_normalization_handles_case_quotes_and_slashes() {
+        assert_eq!(normalize_path_entry("C:\\Tools\\bin\\"), "c:\\tools\\bin");
+        assert_eq!(
+            normalize_path_entry("\"C:\\Tools\\bin\""),
+            "c:\\tools\\bin"
+        );
+        assert_eq!(normalize_path_entry("C:/Tools/bin/"), "c:\\tools\\bin");
+        assert_eq!(
+            normalize_path_entry("  C:\\Tools\\BIN  "),
+            normalize_path_entry("c:\\tools\\bin")
+        );
+        assert_ne!(
+            normalize_path_entry("C:\\Tools\\bin"),
+            normalize_path_entry("C:\\Tools\\other")
+        );
+    }
 }
