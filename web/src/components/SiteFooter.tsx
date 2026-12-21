@@ -1,4 +1,4 @@
-﻿import { links } from "../links";
+import { links } from "../links";
 import { ExternalIcon, Mark } from "./Icons";
 
 export function SiteFooter() {
