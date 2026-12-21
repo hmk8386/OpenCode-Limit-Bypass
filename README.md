@@ -1,11 +1,10 @@
-# OpenCode Limit Bypass
+# opc-bypass
 
-Original project: https://github.com/ShadowySphinX/Opencode-Unlimited-Limit-Bypass-
 
-Manual Cloudflare WARP `/64` identity rotation for OpenCode.
-
-This is a Rust port of the `opencode-unlimited-hop` tool from the Python project.
-It rotates the active WARP IPv6 `/64` block and clears OpenCode client-side rate-limit lockouts.
+<a href="https://opc.hmk.us.ci">
+  <img src="https://opc.hmk.us.ci/og.png" alt="opc-bypass banner">
+</a>
+<p align="center"><strong>Manual Cloudflare WARP <code>/64</code> identity rotation for OpenCode.</strong></p>
 
 ## Build
 
