@@ -1,497 +1,113 @@
-use serde_json::Value;
+mod opencode;
+mod util;
+mod warp;
+
 use std::env;
 use std::fs;
-use std::io::{self, Write};
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
+const VERSION: &str = "2.1.0";
 const BRAND: &str = "opencode-unlimited";
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+const PROBE_MESSAGE: &str = "Ch\u{00e0}o";
+const DEFAULT_CONTINUE_MSG: &str = "ti\u{1ebf}p t\u{1ee5c}";
 
-const ENDPOINTS: [&str; 4] = [
-    "https://opencode.ai/cdn-cgi/trace",
-    "https://api64.ipify.org",
-    "https://cloudflare.com/cdn-cgi/trace",
-    "https://1.1.1.1/cdn-cgi/trace",
-];
-
-fn now_unix() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
+struct Config {
+    keep_client: bool,
+    probe_timeout: f64,
+    max_attempts: usize,
+    force_ipv6: bool,
+    probe_retries: usize,
+    continue_msg: String,
+    restore_timeout: usize,
 }
 
-fn data_root() -> PathBuf {
-    if cfg!(windows) {
-        if let Ok(v) = env::var("LOCALAPPDATA") {
-            return PathBuf::from(v);
-        }
-        return dirs_home().join("AppData").join("Local");
-    }
-    if let Ok(v) = env::var("XDG_DATA_HOME") {
-        return PathBuf::from(v);
-    }
-    dirs_home().join(".local").join("share")
-}
-
-fn dirs_home() -> PathBuf {
-    if let Ok(v) = env::var("HOME") {
-        return PathBuf::from(v);
-    }
-    if let Ok(v) = env::var("USERPROFILE") {
-        return PathBuf::from(v);
-    }
-    PathBuf::from(".")
-}
-
-fn dest_dir() -> PathBuf {
-    data_root().join(BRAND)
-}
-fn scripts_dir() -> PathBuf {
-    dest_dir().join("scripts")
-}
-fn bin_dir() -> PathBuf {
-    dest_dir().join("bin")
-}
-fn guard_dir() -> PathBuf {
-    dest_dir().join("guard")
-}
-fn lane_dir() -> PathBuf {
-    dest_dir().join("lane")
-}
-fn guard_state_file() -> PathBuf {
-    guard_dir().join("state.json")
-}
-fn pause_file() -> PathBuf {
-    dest_dir().join("keeper.pause")
-}
-fn egress_config_file() -> PathBuf {
-    lane_dir().join("egress_mode.json")
-}
-fn opencode_client_file() -> PathBuf {
-    dest_dir().join("opencode_client.json")
-}
-
-fn ensure_dirs() {
-    for d in [dest_dir(), scripts_dir(), bin_dir(), guard_dir(), lane_dir()] {
-        let _ = fs::create_dir_all(d);
-    }
-}
-
-fn run_cmd(program: &str, args: &[&str]) -> (i32, String, String) {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
-        Ok(output) => {
-            let code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            (code, stdout, stderr)
-        }
-        Err(e) => (-1, String::new(), e.to_string()),
-    }
-}
-
-fn find_executable(name: &str) -> Option<String> {
-    // Try direct invocation first.
-    let (code, _, _) = run_cmd(name, &["--version"]);
-    if code == 0 {
-        return Some(name.to_string());
-    }
-    // where.exe on Windows
-    #[cfg(windows)]
-    {
-        let (code, out, _) = run_cmd("where.exe", &[name]);
-        if code == 0 {
-            for line in out.lines() {
-                let p = line.trim();
-                if !p.is_empty() && Path::new(p).is_file() {
-                    return Some(p.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn find_on_path(name: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
-        let (code, out, _) = run_cmd("where.exe", &[name]);
-        if code == 0 {
-            for line in out.lines() {
-                let p = line.trim();
-                if !p.is_empty() && Path::new(p).is_file() {
-                    return Some(p.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn collect_newest_named_file(
-    dir: &Path,
-    file_name: &str,
-    depth: usize,
-    max_depth: usize,
-    best: &mut Option<(SystemTime, PathBuf)>,
-) {
-    if depth > max_depth {
-        return;
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_newest_named_file(&path, file_name, depth + 1, max_depth, best);
-        } else if path
-            .file_name()
-            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(file_name))
-            .unwrap_or(false)
-        {
-            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-            let replace = match best {
-                Some((best_time, _)) => modified > *best_time,
-                None => true,
-            };
-            if replace {
-                *best = Some((modified, path));
-            }
+impl Config {
+    fn from_env(keep_client: bool) -> Self {
+        let probe_timeout = util::env_usize("OUC_PROBE_TIMEOUT", 30).max(1) as f64;
+        let max_attempts = util::env_usize("OUC_MAX_ATTEMPTS", 0);
+        let force_ipv6 = util::env_bool("OUC_FORCE_IPV6", true);
+        let probe_retries = util::env_usize("OUC_PROBE_RETRIES", 1).min(5);
+        let continue_msg = env::var("OUC_CONTINUE_MSG")
+            .unwrap_or_else(|_| DEFAULT_CONTINUE_MSG.to_string());
+        let restore_timeout = util::env_usize("OUC_RESTORE_TIMEOUT", 10).max(1);
+        Self {
+            keep_client,
+            probe_timeout,
+            max_attempts,
+            force_ipv6,
+            probe_retries,
+            continue_msg,
+            restore_timeout,
         }
     }
 }
 
-fn find_newest_named_file(root: &Path, file_name: &str, max_depth: usize) -> Option<String> {
-    if !root.is_dir() {
-        return None;
-    }
-    let mut best = None;
-    collect_newest_named_file(root, file_name, 0, max_depth, &mut best);
-    best.map(|(_, path)| path.to_string_lossy().to_string())
-}
-
-fn find_warp_cli() -> Option<String> {
-    if let Ok(v) = env::var("OUC_WARP_BIN") {
-        let v = v.trim().to_string();
-        if !v.is_empty() && Path::new(&v).is_file() {
-            return Some(v);
-        }
-    }
-    if let Some(p) = find_executable("warp-cli.exe") {
-        return Some(p);
-    }
-    if let Some(p) = find_executable("warp-cli") {
-        return Some(p);
-    }
-    let candidates = [
-        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
-        r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
-    ];
-    for c in candidates {
-        if Path::new(c).is_file() {
-            return Some(c.to_string());
-        }
-    }
-    // LOCALAPPDATA candidate
-    let local = data_root().join("Cloudflare").join("Cloudflare WARP").join("warp-cli.exe");
-    if local.is_file() {
-        return Some(local.to_string_lossy().to_string());
-    }
-    None
-}
-
-fn warp_run(warp_bin: &str, args: &[&str]) -> (i32, String) {
-    // Try --accept-tos first.
-    let mut full: Vec<&str> = vec!["--accept-tos"];
-    full.extend_from_slice(args);
-    let (code, stdout, stderr) = run_cmd(warp_bin, &full);
-    if code == 0 {
-        return (code, format!("{}{}", stdout, if stderr.is_empty() { String::new() } else { format!("\n{}", stderr) }));
-    }
-    let (code2, stdout2, stderr2) = run_cmd(warp_bin, args);
-    let out = format!("{}{}", stdout2, if stderr2.is_empty() { String::new() } else { format!("\n{}", stderr2) });
-    if code2 == 0 {
-        (code2, out)
-    } else {
-        // return first failure output if both fail
-        let out1 = format!("{}{}", stdout, if stderr.is_empty() { String::new() } else { format!("\n{}", stderr) });
-        if out1.trim().is_empty() {
-            (code2, out)
-        } else {
-            (code, out1)
-        }
-    }
-}
-
-fn extract_json(text: &str) -> &str {
-    if let Some(start) = text.find('{') {
-        if let Some(end) = text.rfind('}') {
-            if end >= start {
-                return &text[start..=end];
-            }
-        }
-    }
-    text
-}
-
-fn warp_status(warp_bin: &str) -> (bool, String) {
-    let (rc, out) = warp_run(warp_bin, &["-j", "status"]);
-    if rc == 0 {
-        let json_text = extract_json(&out);
-        if let Ok(v) = serde_json::from_str::<Value>(json_text) {
-            let status_text = v
-                .get("status")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let connected = status_text == "connected";
-            // mode
-            let mut mode = String::new();
-            if let Some(reason) = v.get("reason") {
-                if let Some(sc) = reason.get("SettingsChanged") {
-                    if let Some(current) = sc.get("current") {
-                        if let Some(op) = current.get("operation_mode") {
-                            if let Some(s) = op.as_str() {
-                                mode = s.to_string();
-                            } else if let Some(obj) = op.as_object() {
-                                mode = obj.keys().cloned().collect::<Vec<_>>().join(",");
-                            }
-                        }
-                    }
-                }
-            }
-            if mode.is_empty() {
-                mode = warp_mode(warp_bin);
-            }
-            let _ = connected;
-            return (connected, mode);
-        }
-    }
-    // fallback text
-    let (rc2, out2) = warp_run(warp_bin, &["status"]);
-    let mut connected = false;
-    let mut first = String::new();
-    for line in out2.lines() {
-        let ls = line.trim();
-        if ls.is_empty() {
-            continue;
-        }
-        let low = ls.to_lowercase();
-        if low.contains("status") || low.contains("connected") {
-            if first.is_empty() {
-                first = ls.to_string();
-            }
-            if low.contains("connected") && !low.contains("disconnected") {
-                connected = true;
-                first = ls.to_string();
-                break;
-            }
-        }
-    }
-    let mode = warp_mode(warp_bin);
-    let _ = rc2;
-    let _ = first;
-    (connected, mode)
-}
-
-fn warp_mode(warp_bin: &str) -> String {
-    let (rc, out) = warp_run(warp_bin, &["-j", "settings", "list"]);
-    if rc == 0 {
-        let json_text = extract_json(&out);
-        if let Ok(v) = serde_json::from_str::<Value>(json_text) {
-            let op = v
-                .get("settings")
-                .and_then(|x| x.get("operation_mode"))
-                .or_else(|| v.get("operation_mode"));
-            if let Some(op) = op {
-                if let Some(s) = op.as_str() {
-                    return s.to_string();
-                }
-                if let Some(obj) = op.as_object() {
-                    return obj.keys().cloned().collect::<Vec<_>>().join(",");
-                }
-            }
-        }
-    }
-    let (rc2, out2) = warp_run(warp_bin, &["settings"]);
-    if rc2 == 0 {
-        for line in out2.lines() {
-            let low = line.to_lowercase();
-            if low.contains("mode") && line.contains(':') {
-                let value = line.rsplit(':').nth(1).unwrap_or("").trim().to_lowercase();
-                if ["warp", "proxy", "dns_only", "tunnel_only"].contains(&value.as_str()) {
-                    return value;
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-fn get_protocol(warp_bin: &str) -> String {
-    let (rc, out) = warp_run(warp_bin, &["-j", "settings"]);
-    if rc == 0 {
-        let json_text = extract_json(&out);
-        if let Ok(v) = serde_json::from_str::<Value>(json_text) {
-            let proto = v
-                .get("settings")
-                .and_then(|x| x.get("warp_tunnel_protocol"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !proto.is_empty() {
-                return proto;
-            }
-        }
-    }
-    let (rc2, out2) = warp_run(warp_bin, &["settings"]);
-    if rc2 == 0 {
-        for line in out2.lines() {
-            let low = line.to_lowercase();
-            if low.contains("protocol") {
-                if low.contains("wireguard") {
-                    return "wireguard".to_string();
-                }
-                if low.contains("masque") {
-                    return "masque".to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-fn ensure_protocol(warp_bin: &str) {
-    let current = get_protocol(warp_bin);
-    if current == "wireguard" {
-        return;
-    }
-    let _ = warp_run(warp_bin, &["tunnel", "protocol", "set", "WireGuard"]);
-}
-
-fn ensure_warp_mode(warp_bin: &str, scope: &str) {
-    let desired = if scope == "isolated" {
-        "proxy"
-    } else {
-        "warp"
-    };
-    if warp_mode(warp_bin) == desired {
-        return;
-    }
-    if desired == "proxy" {
-        let _ = warp_run(warp_bin, &["proxy", "port", "40000"]);
-    }
-    let _ = warp_run(warp_bin, &["mode", desired]);
-}
-
-fn registration_healthy(warp_bin: &str) -> bool {
-    let (rc, _) = warp_run(warp_bin, &["registration", "show"]);
-    rc == 0
-}
-
-fn repair_registration(warp_bin: &str, max_tries: i32) -> bool {
-    if registration_healthy(warp_bin) {
-        return true;
-    }
-    let backoff = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0];
-    for attempt in 0..max_tries.max(1) {
-        let wait = backoff[attempt as usize % backoff.len()];
-        if wait > 0.0 {
-            thread::sleep(Duration::from_secs_f64(wait));
-        }
-        let (rc, out) = warp_run(warp_bin, &["registration", "new"]);
-        if rc == 0 {
-            return true;
-        }
-        if out.to_lowercase().contains("old registration") {
-            let _ = warp_run(warp_bin, &["registration", "delete"]);
-        }
-    }
-    false
-}
-
-fn read_scope() -> String {
-    let default_scope = if cfg!(windows) {
-        "tun"
-    } else {
-        "isolated"
-    };
-    let path = egress_config_file();
-    if path.is_file() {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(s) = v.get("warp_scope").and_then(|x| x.as_str()) {
-                    if !s.trim().is_empty() {
-                        return s.to_string();
-                    }
-                }
-            }
-        }
-    }
-    default_scope.to_string()
-}
-
-fn find_curl() -> Option<String> {
-    if let Some(p) = find_executable("curl.exe") {
-        return Some(p);
-    }
-    if let Some(p) = find_executable("curl") {
-        return Some(p);
-    }
-    let winget_links = data_root()
-        .join("Microsoft")
-        .join("WinGet")
-        .join("Links")
-        .join("curl.exe");
-    if winget_links.is_file() {
-        return Some(winget_links.to_string_lossy().to_string());
-    }
-    let packages_root = data_root().join("Microsoft").join("WinGet").join("Packages");
-    if let Ok(entries) = fs::read_dir(&packages_root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_curl_package = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase().starts_with("curl.curl"))
-                .unwrap_or(false);
-            if is_curl_package {
-                if let Some(found) = find_newest_named_file(&path, "curl.exe", 4) {
-                    return Some(found);
-                }
-            }
-        }
-    }
-    None
+fn usage() {
+    println!(
+        "opc-bypass {} - rotate the Cloudflare WARP IPv6 /64 identity for OpenCode (Windows)",
+        VERSION
+    );
+    println!();
+    println!("Usage:");
+    println!("  opc-bypass                 Rotate now, reopen OpenCode, send \"{}\" to verify", PROBE_MESSAGE);
+    println!("                             it replies, and repeat the rotation until it does");
+    println!("  opc-bypass status          Show WARP status, egress IPv6/IPv4, /64 prefix, limit keys");
+    println!("  opc-bypass clear           Only clear OpenCode client-side limit state");
+    println!("  opc-bypass disconnect      Turn Cloudflare WARP off");
+    println!("  opc-bypass install         Install to %LOCALAPPDATA%\\opencode-unlimited\\bin and add it to PATH");
+    println!("  opc-bypass uninstall       Remove the installed binary, state and PATH entry");
+    println!("  opc-bypass -h | --help     Show this help");
+    println!("  opc-bypass -V | --version  Show version");
+    println!();
+    println!("Options:");
+    println!("  --keep-client              Do not close/reopen a running OpenCode client");
+    println!("                             (useful when running from inside OpenCode itself)");
+    println!("  OUC_FORCE_IPV6=0           Do not launch OpenCode with IPv4 disabled; IPv6 is");
+    println!("                             forced by default so the rotated /64 is actually used");
+    println!("  OUC_PROBE_RETRIES=1        Retries for non-limit probe failures on the same IP (max 5)");
+    println!("  OUC_MAX_ATTEMPTS=0         Maximum rotation attempts (0 = unlimited)");
+    println!("  OUC_PROBE_TIMEOUT=30       Seconds to wait for each headless probe reply");
+    println!("  OUC_CONTINUE_MSG           Message sent after reopening the CLI session");
+    println!();
+    println!("Requirements:");
+    println!("  Windows, Cloudflare WARP (warp-cli.exe, https://1.1.1.1/), curl.exe.");
+    println!("  WARP and curl are offered via winget when missing.");
+    println!();
+    println!("How it works:");
+    println!("  1. Detects a running OpenCode Desktop app or CLI, remembers the open CLI");
+    println!("     session id from OpenCode's SQLite database, and stops it before rotating.");
+    println!("  2. Rotates the WARP identity: tunnel rotate-keys + reconnect, and if the");
+    println!("     IPv6 /64 prefix does not change, deletes and re-creates the WARP");
+    println!("     registration so Cloudflare assigns a fresh /64 block. Verifies egress");
+    println!("     IPv6 and IPv4 via https://opencode.ai/cdn-cgi/trace and friends.");
+    println!("  3. Clears client-side free-limit/upsell markers from OpenCode's local state");
+    println!("     (kv.json and drafts.sqlite).");
+    println!("  4. Probes OpenCode headlessly with `opencode run \"{}\"` while forcing IPv6", PROBE_MESSAGE);
+    println!("     (BUN_FEATURE_FLAG_DISABLE_IPV4=1, since OpenCode otherwise tends to connect");
+    println!("     over the shared WARP IPv4 pool). A reply means the new /64 is usable.");
+    println!("     A free-usage-limit notice is the ONLY result that triggers another rotation");
+    println!("     (skipping previously rejected /64 prefixes and tracking rejected IPv4 egress");
+    println!("     for the OUC_FORCE_IPV6=0 fallback). Timeout, empty or other probe errors are");
+    println!("     retried on the same IP (OUC_PROBE_RETRIES) and never mark the /64 as exhausted.");
+    println!("  5. After a successful probe it reopens the remembered CLI session directly");
+    println!("     with `opencode --session <id>` (still with IPv4 disabled), pastes");
+    println!("     \"{}\" + Enter into that terminal (override with OUC_CONTINUE_MSG),", DEFAULT_CONTINUE_MSG);
+    println!("     verifies the message in OpenCode's database, and reports success.");
+    println!("     Return instructions: run `opc-bypass disconnect`.");
 }
 
 fn prompt_yes_no(question: &str) -> bool {
     print!("{} [y/n] ", question);
-    let _ = io::stdout().flush();
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_err() {
+    if std::io::stdin().read_line(&mut answer).is_err() {
         return false;
     }
     matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 fn run_inherited(program: &str, args: &[&str]) -> bool {
-    match Command::new(program).args(args).status() {
+    match std::process::Command::new(program).args(args).status() {
         Ok(status) => status.success(),
         Err(e) => {
             eprintln!("Failed to run {}: {}", program, e);
@@ -501,7 +117,7 @@ fn run_inherited(program: &str, args: &[&str]) -> bool {
 }
 
 fn install_package_with_winget(package_id: &str) -> bool {
-    if find_on_path("winget.exe").is_none() && find_on_path("winget").is_none() {
+    if warp::find_on_path("winget.exe").is_none() && warp::find_on_path("winget").is_none() {
         eprintln!("winget not found; install {} manually.", package_id);
         return false;
     }
@@ -520,11 +136,11 @@ fn install_package_with_winget(package_id: &str) -> bool {
     )
 }
 
-fn ensure_dependencies() -> Option<String> {
-    let mut warp_bin = find_warp_cli();
-    let mut curl_bin = find_curl();
-    if warp_bin.is_some() && curl_bin.is_some() {
-        return warp_bin;
+fn require_deps() -> Option<(String, String)> {
+    let mut warp_bin = warp::find_warp_cli();
+    let mut curl_bin = warp::find_curl();
+    if let (Some(w), Some(c)) = (&warp_bin, &curl_bin) {
+        return Some((w.clone(), c.clone()));
     }
     let mut missing: Vec<&str> = Vec::new();
     if warp_bin.is_none() {
@@ -534,421 +150,47 @@ fn ensure_dependencies() -> Option<String> {
         missing.push("curl (curl.exe)");
     }
     println!("Missing dependencies: {}", missing.join(", "));
-    if !prompt_yes_no("Install missing dependencies now?") {
-        eprintln!(
-            "Cannot continue without: {}. Install them manually, then run opc-bypass again.",
-            missing.join(", ")
-        );
-        return None;
-    }
-    if warp_bin.is_none() {
-        let _ = install_package_with_winget("Cloudflare.Warp");
-        for _ in 0..15 {
-            if let Some(found) = find_warp_cli() {
-                warp_bin = Some(found);
-                break;
-            }
-            thread::sleep(Duration::from_secs(1));
-        }
+    if util::stdin_is_terminal() && prompt_yes_no("Install missing dependencies now with winget?") {
         if warp_bin.is_none() {
-            eprintln!("Cloudflare WARP still not found. Install it manually from https://1.1.1.1/ and run opc-bypass again.");
-        }
-    }
-    if curl_bin.is_none() {
-        let _ = install_package_with_winget("cURL.cURL");
-        for _ in 0..10 {
-            if let Some(found) = find_curl() {
-                curl_bin = Some(found);
-                break;
+            let _ = install_package_with_winget("Cloudflare.Warp");
+            for _ in 0..15 {
+                if let Some(found) = warp::find_warp_cli() {
+                    warp_bin = Some(found);
+                    break;
+                }
+                util::sleep_ms(1000);
             }
-            thread::sleep(Duration::from_secs(1));
+            if warp_bin.is_none() {
+                eprintln!("Cloudflare WARP still not found. Install it manually from https://1.1.1.1/ and run opc-bypass again.");
+            }
         }
         if curl_bin.is_none() {
-            eprintln!("curl still not found after install. Open a new terminal and run opc-bypass again.");
-        }
-    }
-    if warp_bin.is_none() || curl_bin.is_none() {
-        return None;
-    }
-    println!("Dependencies ready; continuing.");
-    warp_bin
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            !v.is_private()
-                && !v.is_loopback()
-                && !v.is_link_local()
-                && !v.is_multicast()
-                && !v.is_unspecified()
-                && !v.is_broadcast()
-                && !v.is_documentation()
-        }
-        IpAddr::V6(v) => {
-            !v.is_loopback()
-                && !v.is_unspecified()
-                && !v.is_multicast()
-                && !v.is_unique_local()
-                && !v.is_unicast_link_local()
-        }
-    }
-}
-
-fn parse_ipv6_groups(addr: &str) -> Option<[u16; 8]> {
-    let clean = addr.trim().split('%').next().unwrap_or("").trim();
-    if clean.is_empty() {
-        return None;
-    }
-    // Split off zone id already handled. Expand ::.
-    let mut left: Vec<&str> = Vec::new();
-    let mut right: Vec<&str> = Vec::new();
-    if clean.contains("::") {
-        let parts: Vec<&str> = clean.split("::").collect();
-        if parts.len() != 2 {
-            return None;
-        }
-        if !parts[0].is_empty() {
-            left = parts[0].split(':').collect();
-        }
-        if !parts[1].is_empty() {
-            right = parts[1].split(':').collect();
-        }
-    } else {
-        left = clean.split(':').collect();
-    }
-    // Handle IPv4-mapped tail (not common here) by ignoring.
-    let total = left.len() + right.len();
-    if total > 8 {
-        return None;
-    }
-    let mut groups = [0u16; 8];
-    let mut idx = 0;
-    for part in &left {
-        if part.is_empty() {
-            continue;
-        }
-        groups[idx] = u16::from_str_radix(part, 16).ok()?;
-        idx += 1;
-    }
-    // fill zeros for ::
-    if clean.contains("::") {
-        let zeros = 8 - total;
-        idx += zeros;
-    }
-    for part in &right {
-        if part.is_empty() {
-            continue;
-        }
-        if idx >= 8 {
-            return None;
-        }
-        groups[idx] = u16::from_str_radix(part, 16).ok()?;
-        idx += 1;
-    }
-    // If no :: and total < 8, invalid.
-    if !clean.contains("::") && total != 8 {
-        return None;
-    }
-    Some(groups)
-}
-
-fn normalize_prefix(addr: &str) -> Option<[u16; 4]> {
-    let groups = parse_ipv6_groups(addr)?;
-    Some([groups[0], groups[1], groups[2], groups[3]])
-}
-
-fn valid_public_ip(text: &str) -> String {
-    let cand = text.trim().split('%').next().unwrap_or("").trim();
-    if cand.is_empty() || cand.len() > 64 || cand.contains(' ') || cand.contains('<') || cand.contains('>') || cand.contains('"') || cand.contains('\'') {
-        return String::new();
-    }
-    if let Ok(ip) = cand.parse::<IpAddr>() {
-        if is_public_ip(ip) {
-            return ip.to_string();
-        }
-    }
-    String::new()
-}
-
-fn parse_egress_body(text: &str) -> String {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("ip=") {
-            let found = valid_public_ip(&line[3..]);
-            if !found.is_empty() {
-                return found;
-            }
-        }
-    }
-    valid_public_ip(text)
-}
-
-fn curl_egress(curl: &str, proxy: &str, ipv6: bool, timeout: f64, insecure: bool) -> String {
-    for endpoint in ENDPOINTS {
-        let mut args: Vec<String> = vec![
-            "-sS".to_string(),
-            "--max-time".to_string(),
-            ((timeout as i64).max(2)).to_string(),
-        ];
-        if ipv6 {
-            args.push("-6".to_string());
-        }
-        if !proxy.is_empty() {
-            args.push("-x".to_string());
-            args.push(proxy.to_string());
-            if insecure && proxy.to_lowercase().starts_with("https://") {
-                args.push("--proxy-insecure".to_string());
-            }
-        }
-        args.push(endpoint.to_string());
-        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let (code, stdout, _stderr) = run_cmd(curl, &arg_refs);
-        if code == 0 || !stdout.is_empty() {
-            let found = parse_egress_body(&stdout);
-            if !found.is_empty() {
-                return found;
-            }
-        }
-    }
-    String::new()
-}
-
-fn get_egress_ip(scope: &str) -> String {
-    let curl = match find_curl() {
-        Some(c) => c,
-        None => return String::new(),
-    };
-    if scope == "isolated" {
-        let found = curl_egress(&curl, "socks5h://127.0.0.1:40000", false, 6.0, false);
-        if !found.is_empty() {
-            return found;
-        }
-    } else {
-        let found = curl_egress(&curl, "", true, 6.0, false);
-        if !found.is_empty() {
-            return found;
-        }
-        // urllib-style fallback through the environment proxy (no forced -6).
-        let found = curl_egress(&curl, "", false, 6.0, false);
-        if !found.is_empty() {
-            return found;
-        }
-    }
-    String::new()
-}
-
-fn get_public_v6(scope: &str) -> String {
-    let egress = get_egress_ip(scope);
-    if egress.contains(':') {
-        return egress;
-    }
-    String::new()
-}
-
-fn get_warp_local_v6() -> Option<String> {
-    let (code, out, _) = run_cmd("netsh", &["interface", "ipv6", "show", "addresses"]);
-    if code != 0 {
-        return None;
-    }
-    for line in out.lines() {
-        // find IPv6-like tokens
-        for token in line.split_whitespace() {
-            let cand = token.trim_matches(|c: char| c == ':' || c == ',' || c == ';');
-            // crude: try parse
-            if let Ok(ip) = cand.parse::<std::net::Ipv6Addr>() {
-                let s = ip.to_string();
-                if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
-                    continue;
+            let _ = install_package_with_winget("cURL.cURL");
+            for _ in 0..10 {
+                if let Some(found) = warp::find_curl() {
+                    curl_bin = Some(found);
+                    break;
                 }
-                // Cloudflare ranges: 2606:, 2a09:
-                let low = ip.to_string().to_lowercase();
-                if low.starts_with("2606:") || low.starts_with("2a09:") {
-                    return Some(s);
-                }
+                util::sleep_ms(1000);
+            }
+            if curl_bin.is_none() {
+                eprintln!("curl still not found after install. Open a new terminal and run opc-bypass again.");
             }
         }
     }
-    None
-}
-
-fn read_guard_blacklist() -> Vec<String> {
-    let path = guard_state_file();
-    if !path.is_file() {
-        return Vec::new();
-    }
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(arr) = v.get("blacklist").and_then(|x| x.as_array()) {
-                return arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
+    match (warp_bin, curl_bin) {
+        (Some(w), Some(c)) => {
+            println!("Dependencies ready; continuing.");
+            Some((w, c))
         }
-    }
-    Vec::new()
-}
-
-fn write_pause(reason: &str, seconds: i64) {
-    ensure_dirs();
-    let until = now_unix() + seconds as f64;
-    let pid = std::process::id();
-    let payload = serde_json::json!({
-        "until": until,
-        "reason": reason,
-        "pid": pid
-    });
-    let _ = fs::write(pause_file(), serde_json::to_string(&payload).unwrap_or_default());
-}
-
-fn remove_pause() {
-    let _ = fs::remove_file(pause_file());
-}
-
-fn clear_opencode_free_limit() -> usize {
-    let mut candidates = Vec::new();
-    if let Ok(appdata) = env::var("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("ai.opencode.desktop").join("drafts.sqlite"));
-    }
-    candidates.push(dirs_home().join(".config").join("ai.opencode.desktop").join("drafts.sqlite"));
-    candidates.push(dirs_home().join(".local").join("share").join("opencode").join("drafts.sqlite"));
-
-    let mut deleted = 0usize;
-    for db_path in candidates {
-        if !db_path.is_file() {
-            continue;
-        }
-        if let Ok(conn) = rusqlite::Connection::open(&db_path) {
-            let _ = conn.execute("PRAGMA busy_timeout=5000", []);
-            let res = conn.execute(
-                "DELETE FROM state WHERE key IN ('free-limit','go-upsell','free_usage_limit','usage_limit','quota_exceeded')",
-                [],
+        _ => {
+            eprintln!(
+                "Cannot continue without: {}. Install them manually, then run opc-bypass again.",
+                missing.join(", ")
             );
-            if let Ok(n) = res {
-                deleted += n;
-                let _ = conn.execute("COMMIT", []);
-            }
+            None
         }
     }
-    deleted
-}
-
-fn full_registration_reset(warp_bin: &str, scope: &str) -> bool {
-    let _ = warp_run(warp_bin, &["disconnect"]);
-    let _ = warp_run(warp_bin, &["registration", "delete"]);
-    for _ in 0..15 {
-        if !registration_healthy(warp_bin) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(300));
-    }
-    if !repair_registration(warp_bin, 4) {
-        return false;
-    }
-    ensure_warp_mode(warp_bin, scope);
-    let _ = warp_run(warp_bin, &["connect"]);
-    true
-}
-
-fn hop_once(warp_bin: &str, avoid_raw: &[String], previous: &str) -> Option<String> {
-    let mut avoid: Vec<[u16; 4]> = avoid_raw
-        .iter()
-        .filter_map(|v| normalize_prefix(v))
-        .collect();
-    if let Some(p) = normalize_prefix(previous) {
-        if !avoid.contains(&p) {
-            avoid.push(p);
-        }
-    }
-    let avoid_set = avoid;
-
-    let scope = read_scope();
-    ensure_warp_mode(warp_bin, &scope);
-    ensure_protocol(warp_bin);
-
-    // connect if disconnected
-    let (connected, _) = warp_status(warp_bin);
-    if !connected {
-        let _ = warp_run(warp_bin, &["connect"]);
-        for _ in 0..4 {
-            thread::sleep(Duration::from_secs_f64(1.5));
-            let (c, _) = warp_status(warp_bin);
-            if c {
-                break;
-            }
-        }
-        let (c, _) = warp_status(warp_bin);
-        if !c {
-            return None;
-        }
-    }
-
-    let mut seen: Option<String> = None;
-
-    for _rotation in 0..3 {
-        let _ = warp_run(warp_bin, &["tunnel", "rotate-keys"]);
-        let _ = warp_run(warp_bin, &["disconnect"]);
-        thread::sleep(Duration::from_millis(800));
-        let _ = warp_run(warp_bin, &["connect"]);
-
-        for _ in 0..6 {
-            thread::sleep(Duration::from_secs_f64(1.5));
-            // rotated_egress
-            let (conn, _) = warp_status(warp_bin);
-            if conn {
-                let cand = get_public_v6(&scope);
-                if !cand.is_empty() {
-                    if let Some(pref) = normalize_prefix(&cand) {
-                        if !avoid_set.contains(&pref) {
-                            return Some(cand);
-                        }
-                    }
-                }
-            }
-        }
-        let observed = get_public_v6(&scope);
-        if !observed.is_empty() {
-            seen = Some(observed);
-        }
-        let (conn, _) = warp_status(warp_bin);
-        if !conn {
-            if repair_registration(warp_bin, 4) {
-                ensure_warp_mode(warp_bin, &scope);
-                let _ = warp_run(warp_bin, &["connect"]);
-            }
-        }
-    }
-
-    // full registration reset
-    if full_registration_reset(warp_bin, &scope) {
-        for _ in 0..6 {
-            thread::sleep(Duration::from_secs_f64(1.5));
-            let (conn, _) = warp_status(warp_bin);
-            if conn {
-                let cand = get_public_v6(&scope);
-                if !cand.is_empty() {
-                    if let Some(pref) = normalize_prefix(&cand) {
-                        if !avoid_set.contains(&pref) {
-                            return Some(cand);
-                        }
-                    }
-                }
-            }
-            let observed = get_public_v6(&scope);
-            if !observed.is_empty() {
-                seen = Some(observed);
-            }
-        }
-    }
-
-    let (conn, _) = warp_status(warp_bin);
-    if !conn {
-        return None;
-    }
-    // reused or unreachable -> None
-    let _ = seen;
-    None
 }
 
 fn normalize_path_entry(entry: &str) -> String {
@@ -962,27 +204,26 @@ fn normalize_path_entry(entry: &str) -> String {
 }
 
 fn read_user_path() -> String {
-    let mut value = String::new();
     #[cfg(windows)]
     {
         use winreg::enums::*;
         use winreg::RegKey;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ) {
-            value = env_key.get_value("Path").unwrap_or_default();
+            return env_key.get_value("Path").unwrap_or_default();
         }
     }
-    value
+    String::new()
 }
 
-fn write_user_path(new_path: &String) -> bool {
+fn write_user_path(new_path: &str) -> bool {
     #[cfg(windows)]
     {
         use winreg::enums::*;
         use winreg::RegKey;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
-            return env_key.set_value("Path", new_path).is_ok();
+            return env_key.set_value("Path", &new_path.to_string()).is_ok();
         }
     }
     false
@@ -1049,7 +290,7 @@ fn ensure_dir_in_user_path(dir: &Path) -> bool {
 }
 
 fn ensure_bin_dir_in_user_path() -> bool {
-    ensure_dir_in_user_path(&bin_dir())
+    ensure_dir_in_user_path(&util::bin_dir())
 }
 
 fn remove_dir_from_user_path(dir: &Path) -> bool {
@@ -1082,7 +323,7 @@ fn remove_dir_from_user_path(dir: &Path) -> bool {
 }
 
 fn remove_bin_dir_from_user_path() -> bool {
-    remove_dir_from_user_path(&bin_dir())
+    remove_dir_from_user_path(&util::bin_dir())
 }
 
 fn ensure_opc_bypass_in_path() {
@@ -1097,9 +338,9 @@ fn ensure_opc_bypass_in_path() {
                 return;
             }
         }
-        ensure_dirs();
-        let target = bin_dir().join("opc-bypass.exe");
-        let mut dir_to_add = bin_dir();
+        util::ensure_dirs();
+        let target = util::bin_dir().join("opc-bypass.exe");
+        let mut dir_to_add = util::bin_dir();
         if current_exe != target {
             if let Err(e) = fs::copy(&current_exe, &target) {
                 eprintln!("Could not copy opc-bypass to {}: {}", target.display(), e);
@@ -1115,7 +356,7 @@ fn ensure_opc_bypass_in_path() {
 }
 
 fn install() -> i32 {
-    ensure_dirs();
+    util::ensure_dirs();
     let current_exe = match env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -1123,7 +364,7 @@ fn install() -> i32 {
             return 1;
         }
     };
-    let target = bin_dir().join("opc-bypass.exe");
+    let target = util::bin_dir().join("opc-bypass.exe");
     if current_exe != target {
         if let Err(e) = fs::copy(&current_exe, &target) {
             eprintln!("Failed to copy binary: {}", e);
@@ -1145,7 +386,7 @@ fn uninstall() -> i32 {
     {
         let _ = remove_bin_dir_from_user_path();
     }
-    let dir = dest_dir();
+    let dir = util::dest_dir();
     let _ = fs::remove_dir_all(&dir);
     if dir.exists() {
         eprintln!("Could not fully remove {}. Close any running opc-bypass and delete it manually.", dir.display());
@@ -1155,369 +396,91 @@ fn uninstall() -> i32 {
     0
 }
 
-struct OpencodeRunState {
-    desktop_running: bool,
-    cli_running: bool,
-    desktop_path: Option<String>,
-    cli_path: Option<String>,
-}
-
-fn classify_opencode_process(name: &str, exe_path: &str) -> Option<&'static str> {
-    let file_name = if exe_path.trim().is_empty() {
-        name.to_string()
-    } else {
-        Path::new(exe_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| name.to_string())
-    };
-    let lower_name = file_name.to_lowercase();
-    if lower_name == "opencode-cli.exe" {
-        return Some("cli");
-    }
-    if lower_name == "opencode-pty.exe" {
-        return None;
-    }
-    let lower_path = exe_path.to_lowercase().replace('/', "\\");
-    if lower_path.contains("ai.opencode.desktop") {
-        return Some("desktop");
-    }
-    if lower_path.contains(".opencode\\bin") || lower_path.contains(".bun\\bin") {
-        return Some("cli");
-    }
-    if lower_path.contains("programs\\opencode\\")
-        || lower_path.contains("program files\\opencode\\")
-        || lower_path.contains("program files (x86)\\opencode\\")
-    {
-        return Some("desktop");
-    }
-    if file_name == "OpenCode.exe" {
-        return Some("desktop");
-    }
-    if lower_name == "opencode.exe" {
-        return Some("cli");
-    }
-    None
-}
-
-fn running_opencode_process_infos() -> Vec<(String, String)> {
-    let script = "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'OpenCode.exe' -or $_.Name -eq 'opencode-cli.exe' -or $_.Name -eq 'opencode.exe' } | Select-Object Name, ExecutablePath | ConvertTo-Json -Compress";
-    let (code, stdout, _) = run_cmd("powershell.exe", &["-NoProfile", "-Command", script]);
-    if code != 0 {
-        return Vec::new();
-    }
-    let text = stdout.trim();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let value: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let items = match value {
-        Value::Array(items) => items,
-        other => vec![other],
-    };
-    let mut infos = Vec::new();
-    for item in items {
-        let name = item
-            .get("Name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let exe_path = item
-            .get("ExecutablePath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !name.is_empty() {
-            infos.push((name, exe_path));
-        }
-    }
-    infos
-}
-
-fn tasklist_process_names() -> Vec<String> {
-    let (_, out, _) = run_cmd("tasklist", &["/FO", "CSV", "/NH"]);
-    let mut names = Vec::new();
-    for line in out.lines() {
-        let trimmed = line.trim().trim_start_matches('"');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let name = trimmed.split(',').next().unwrap_or("").trim_end_matches('"');
-        if !name.is_empty() {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
-fn detect_opencode_client() -> OpencodeRunState {
-    let mut state = OpencodeRunState {
-        desktop_running: false,
-        cli_running: false,
-        desktop_path: None,
-        cli_path: None,
-    };
-    let infos = running_opencode_process_infos();
-    if infos.is_empty() {
-        let names = tasklist_process_names();
-        state.desktop_running = names.iter().any(|n| n == "OpenCode.exe");
-        state.cli_running = names
-            .iter()
-            .any(|n| n == "opencode-cli.exe" || n == "opencode.exe");
-        return state;
-    }
-    for (name, exe_path) in infos {
-        match classify_opencode_process(&name, &exe_path) {
-            Some("desktop") => {
-                state.desktop_running = true;
-                if state.desktop_path.is_none()
-                    && !exe_path.is_empty()
-                    && Path::new(&exe_path).is_file()
-                {
-                    state.desktop_path = Some(exe_path);
-                }
-            }
-            Some("cli") => {
-                state.cli_running = true;
-                if state.cli_path.is_none()
-                    && !exe_path.is_empty()
-                    && Path::new(&exe_path).is_file()
-                {
-                    state.cli_path = Some(exe_path);
-                }
-            }
-            _ => {}
-        }
-    }
-    state
-}
-
-fn decide_opencode_client_mode(desktop_running: bool, cli_running: bool) -> &'static str {
-    if desktop_running {
-        "desktop"
-    } else if cli_running {
-        "cli"
-    } else {
-        "none"
-    }
-}
-
-fn save_opencode_client(
-    mode: &str,
-    exe_path: Option<&str>,
-    desktop_running: bool,
-    cli_running: bool,
-) {
-    ensure_dirs();
-    let payload = serde_json::json!({
-        "mode": mode,
-        "executable": exe_path.unwrap_or(""),
-        "desktop_running": desktop_running,
-        "cli_running": cli_running,
-        "updated_at": now_unix()
-    });
-    let _ = fs::write(
-        opencode_client_file(),
-        serde_json::to_string(&payload).unwrap_or_default(),
-    );
-}
-
-fn saved_opencode_executable(mode: &str) -> Option<String> {
-    let text = fs::read_to_string(opencode_client_file()).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    if value.get("mode").and_then(|v| v.as_str()) != Some(mode) {
-        return None;
-    }
-    let exe = value
-        .get("executable")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if !exe.is_empty() && Path::new(&exe).is_file() {
-        Some(exe)
-    } else {
-        None
-    }
-}
-
-fn find_desktop_exe() -> Option<String> {
-    let local = data_root();
-    let candidates = [
-        local
-            .join("Programs")
-            .join("ai.opencode.desktop")
-            .join("OpenCode.exe"),
-        local.join("Programs").join("OpenCode").join("OpenCode.exe"),
-        local.join("OpenCode").join("OpenCode.exe"),
-        PathBuf::from(r"C:\Program Files\OpenCode\OpenCode.exe"),
-        PathBuf::from(r"C:\Program Files\ai.opencode.desktop\OpenCode.exe"),
-    ];
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    find_on_path("OpenCode.exe")
-}
-
-fn find_cli_exe() -> Option<String> {
-    let appdata = env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs_home().join("AppData").join("Roaming"));
-    let desktop_cli_root = appdata.join("ai.opencode.desktop").join("cli");
-    if let Some(found) = find_newest_named_file(&desktop_cli_root, "opencode-cli.exe", 4) {
-        return Some(found);
-    }
-    let local = data_root();
-    let home = dirs_home();
-    let candidates = [
-        local
-            .join("Programs")
-            .join("ai.opencode.desktop")
-            .join("resources")
-            .join("opencode-cli.exe"),
-        home.join(".opencode").join("bin").join("opencode.exe"),
-        local.join("opencode").join("opencode.exe"),
-        home.join(".bun").join("bin").join("opencode.exe"),
-        appdata.join("npm").join("opencode.cmd"),
-    ];
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    find_on_path("opencode.exe")
-        .or_else(|| find_on_path("opencode.cmd"))
-        .or_else(|| find_on_path("opencode-cli.exe"))
-        .or_else(|| find_on_path("opencode"))
-}
-
-fn resolve_opencode_executable(mode: &str, state: &OpencodeRunState) -> Option<String> {
-    match mode {
-        "desktop" => state
-            .desktop_path
-            .clone()
-            .filter(|p| Path::new(p.as_str()).is_file())
-            .or_else(find_desktop_exe)
-            .or_else(|| saved_opencode_executable("desktop")),
-        "cli" => state
-            .cli_path
-            .clone()
-            .filter(|p| Path::new(p.as_str()).is_file())
-            .or_else(find_cli_exe)
-            .or_else(|| saved_opencode_executable("cli")),
-        _ => None,
-    }
-}
-
-fn kill_opencode_processes() {
-    for name in ["OpenCode.exe", "opencode-cli.exe", "opencode.exe"] {
-        let _ = run_cmd("taskkill", &["/F", "/IM", name]);
-    }
-}
-
-fn wait_opencode_stopped() {
-    let targets = ["opencode.exe", "opencode-cli.exe"];
-    for _ in 0..10 {
-        let names = tasklist_process_names();
-        let still_running = names
-            .iter()
-            .any(|n| targets.contains(&n.to_lowercase().as_str()));
-        if !still_running {
-            return;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-    eprintln!("Warning: OpenCode processes may still be running.");
-}
-
-fn reopen_opencode_client(mode: &str, exe_path: Option<String>) {
-    let exe = match exe_path {
-        Some(p) if Path::new(&p).is_file() => p,
-        _ => {
-            eprintln!("Could not find the {} executable to reopen.", mode);
-            return;
-        }
-    };
-    if mode == "desktop" {
-        println!("Reopening OpenCode Desktop: {}", exe);
-        let mut cmd = Command::new(&exe);
-        if let Ok(cwd) = env::current_dir() {
-            cmd.current_dir(cwd);
-        }
-        match cmd.spawn() {
-            Ok(_) => {}
-            Err(e) => eprintln!("Failed to reopen OpenCode Desktop: {}", e),
-        }
-        return;
-    }
-    if mode == "cli" {
-        println!("Reopening OpenCode CLI: {}", exe);
-        let cwd = env::current_dir().unwrap_or_else(|_| dirs_home());
-        let lower_exe = exe.to_lowercase();
-        let mut cmd = if lower_exe.ends_with(".cmd") || lower_exe.ends_with(".bat") {
-            let mut cmd = Command::new("cmd");
-            cmd.args([
-                "/c",
-                "start",
-                "",
-                "/D",
-                &cwd.to_string_lossy(),
-                &exe,
-            ]);
-            cmd
-        } else {
-            let mut cmd = Command::new(&exe);
-            cmd.current_dir(&cwd);
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(CREATE_NEW_CONSOLE);
-            }
-            cmd
-        };
-        match cmd.spawn() {
-            Ok(_) => {}
-            Err(e) => eprintln!("Failed to reopen OpenCode CLI: {}", e),
-        }
-    }
-}
-
 fn open_warp_gui() {
     let candidates = [
         r"C:\Program Files\Cloudflare\Cloudflare WARP\Cloudflare WARP.exe",
         r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\Cloudflare WARP.exe",
     ];
-    for c in candidates {
-        if Path::new(c).is_file() {
-            let mut cmd = Command::new(c);
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let _ = cmd.spawn();
+    for candidate in candidates {
+        if Path::new(candidate).is_file() {
+            let _ = util::spawn_cmd(candidate, &[], &[], &[], None, false);
             return;
         }
     }
 }
 
-fn disconnect_warp() -> i32 {
-    let warp_bin = match find_warp_cli() {
-        Some(w) => w,
+fn cmd_status() -> i32 {
+    let warp_bin = warp::find_warp_cli();
+    let curl_bin = warp::find_curl();
+    if let Some(ref bin) = warp_bin {
+        println!("warp-cli: {}", bin);
+        let (_, out) = warp::warp_run(bin, &["-j", "status"]);
+        println!("{}", out.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mode = warp::warp_mode(bin);
+        if !mode.is_empty() {
+            println!("mode: {}", mode);
+        }
+        if warp::registration_healthy(bin) {
+            println!("registration: present");
+        } else {
+            println!("registration: missing");
+        }
+    } else {
+        println!("warp-cli: not found");
+    }
+    let scope = warp::read_scope(warp_bin.as_deref().unwrap_or(""));
+    if let (Some(ref bin), Some(_)) = (&warp_bin, &curl_bin) {
+        if warp::warp_status_connected(bin) {
+            let ip = warp::get_public_v6(&scope);
+            println!("egress IPv6: {}", if ip.is_empty() { "none" } else { &ip });
+            if let Some(pref) = warp::ipv6_prefix(&ip) {
+                println!("active /64: {}", pref);
+            }
+            let ip4 = warp::get_public_v4(&scope);
+            println!("egress IPv4: {}", if ip4.is_empty() { "none" } else { &ip4 });
+        }
+    }
+    let hits = opencode::kv_limit_keys();
+    println!(
+        "limit keys: {}",
+        if hits.is_empty() {
+            "none".to_string()
+        } else {
+            hits.join(", ")
+        }
+    );
+    let client = opencode::detect_opencode_client();
+    if client.mode == "none" {
+        println!("OpenCode client: not running");
+    } else {
+        let exe = opencode::resolve_opencode_executable(&client.mode, &client);
+        match exe {
+            Some(path) => println!("OpenCode client: running ({}) -> {}", client.mode, path),
+            None => println!("OpenCode client: running ({})", client.mode),
+        }
+    }
+    0
+}
+
+fn cmd_clear() -> i32 {
+    let count = opencode::clear_client_state();
+    println!("Cleared {} OpenCode limit marker(s).", count);
+    0
+}
+
+fn cmd_disconnect() -> i32 {
+    let warp_bin = match warp::find_warp_cli() {
+        Some(b) => b,
         None => {
             eprintln!("warp-cli.exe not found; Cloudflare WARP does not appear to be installed.");
             return 1;
         }
     };
-    let (code, _) = warp_run(&warp_bin, &["disconnect"]);
-    if code != 0 {
+    if warp::warp_run(&warp_bin, &["disconnect"]).0 != 0 {
         eprintln!("Failed to disconnect Cloudflare WARP.");
         return 1;
     }
-    let (connected, _) = warp_status(&warp_bin);
-    if connected {
+    if warp::warp_status_connected(&warp_bin) {
         eprintln!("Cloudflare WARP is still connected.");
         return 1;
     }
@@ -1525,130 +488,456 @@ fn disconnect_warp() -> i32 {
     0
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() > 1 && (args[1] == "install" || args[1] == "--install" || args[1] == "setup" || args[1] == "--setup") {
-        std::process::exit(install());
+fn open_client_for_user(
+    client: &opencode::DetectedClient,
+    config: &Config,
+    remembered: &opencode::RememberedSession,
+) -> Option<u32> {
+    if config.keep_client || client.mode == "none" {
+        return None;
     }
-    if args.len() > 1 && (args[1] == "uninstall" || args[1] == "--uninstall") {
-        std::process::exit(uninstall());
+    let exe = opencode::resolve_opencode_executable(&client.mode, client)?;
+    let mut session_args: Vec<String> = Vec::new();
+    if client.mode == "cli"
+        && !remembered.id.is_empty()
+        && remembered
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        session_args.push("--session".to_string());
+        session_args.push(remembered.id.clone());
     }
-    if args.len() > 1 && (args[1] == "disconnect" || args[1] == "--disconnect" || args[1] == "off") {
-        std::process::exit(disconnect_warp());
+    let refs: Vec<&str> = session_args.iter().map(|s| s.as_str()).collect();
+    util::trace(&format!(
+        "reopen: mode={} exe={} args={} force_ipv6={}",
+        client.mode,
+        exe,
+        session_args.join(","),
+        config.force_ipv6
+    ));
+    let log_off = opencode::open_client_log_offset();
+    let pid = opencode::reopen_opencode_client(&client.mode, &exe, &refs, config.force_ipv6)?;
+    if client.mode == "cli" {
+        if !opencode::wait_for_cli_ready(log_off) {
+            return None;
+        }
+        let after = opencode::detect_opencode_client();
+        util::trace(&format!(
+            "reopen: wait result=0 mode={} pids={}",
+            after.mode,
+            after.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")
+        ));
     }
-    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
-        println!("opc-bypass: manually rotate the Cloudflare WARP /64 identity.");
-        println!("Usage: opc-bypass [install|uninstall|disconnect]");
-        println!("Run \"opc-bypass disconnect\" to turn Cloudflare WARP off without hunting through hidden icons.");
-        println!("Checks for warp-cli.exe and curl.exe and offers to install missing ones with winget.");
-        println!("Closes a running OpenCode client before rotating, then reopens it. Desktop takes priority when both Desktop and CLI are running.");
-        std::process::exit(0);
-    }
+    Some(pid)
+}
 
-    let warp_bin = match ensure_dependencies() {
-        Some(w) => w,
-        None => std::process::exit(1),
+fn cmd_rotate(config: &Config) -> i32 {
+    util::reset_trace();
+    util::trace(&format!(
+        "rotate: start (version {}, warp={:?})",
+        VERSION,
+        warp::find_warp_cli()
+    ));
+    let (warp_bin, curl_bin) = match require_deps() {
+        Some(deps) => deps,
+        None => return 1,
     };
-
+    util::trace(&format!(
+        "rotate: deps ok (warp={} curl={})",
+        warp_bin, curl_bin
+    ));
     ensure_opc_bypass_in_path();
-
     open_warp_gui();
 
-    let run_state = detect_opencode_client();
-    let client_mode =
-        decide_opencode_client_mode(run_state.desktop_running, run_state.cli_running).to_string();
-    let client_exe = resolve_opencode_executable(&client_mode, &run_state);
-    if client_mode != "none" {
-        if run_state.desktop_running && run_state.cli_running {
-            println!("Detected OpenCode Desktop and CLI running; using Desktop.");
-        } else if run_state.desktop_running {
-            println!("Detected OpenCode Desktop running.");
+    let scope = warp::read_scope(&warp_bin);
+    let mut probe_bin = opencode::find_cli_exe();
+    let client = opencode::detect_opencode_client();
+    if client.mode == "cli" {
+        if let Some(exe) = opencode::resolve_opencode_executable("cli", &client) {
+            probe_bin = Some(exe);
+        }
+    }
+    util::trace(&format!(
+        "rotate: detected mode={} exe={:?} pids={} probe={:?}",
+        client.mode,
+        opencode::resolve_opencode_executable(&client.mode, &client),
+        client.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","),
+        probe_bin
+    ));
+
+    let remembered = if client.mode == "cli" {
+        let session = opencode::remember_original_session();
+        if session.id.is_empty() {
+            util::trace(&format!("rotate: remember failed detail={}", session.detail));
+            if !config.keep_client {
+                eprintln!(
+                    "Could not remember the current OpenCode session: {}.",
+                    if session.detail.is_empty() { "unknown" } else { &session.detail }
+                );
+                eprintln!("Refusing to close OpenCode without a remembered session.");
+                return 1;
+            }
         } else {
-            println!("Detected OpenCode CLI running.");
+            println!("Remembered OpenCode session: {}", session.title);
+            util::trace(&format!(
+                "rotate: remembered session id={} title={} detail={}",
+                session.id, session.title, session.detail
+            ));
         }
-        save_opencode_client(
-            &client_mode,
-            client_exe.as_deref(),
-            run_state.desktop_running,
-            run_state.cli_running,
-        );
-        println!("Closing OpenCode ({}) before rotation...", client_mode);
-        kill_opencode_processes();
-        wait_opencode_stopped();
+        session
     } else {
-        println!("No running OpenCode client detected; nothing to close or reopen.");
-    }
-
-    let old_v6 = get_public_v6(&read_scope());
-    let old_display = if old_v6.is_empty() {
-        get_warp_local_v6().unwrap_or_else(|| "?".to_string())
-    } else {
-        old_v6.clone()
+        opencode::RememberedSession::default()
     };
-    println!("old /64: {}", old_display);
 
-    let avoid_raw = read_guard_blacklist();
-
-    println!("-- rotating --");
-    write_pause("zen-hop", 300);
-
-    let new_v6 = hop_once(&warp_bin, &avoid_raw, &old_display);
-
-    remove_pause();
-
-    let mut exit_code = 0;
-    match new_v6 {
-        None => {
-            println!("-- rotation failed; the keeper will keep the tunnel alive and retry --");
-            exit_code = 1;
+    let have_probe = match &probe_bin {
+        Some(bin) if Path::new(bin).is_file() => true,
+        _ => {
+            println!("OpenCode CLI not found; skipping the chat probe and retry loop.");
+            false
         }
-        Some(new_v6) => {
-            let cleared = clear_opencode_free_limit();
-            if cleared > 0 {
-                println!("Cleared {} OpenCode free-limit row(s).", cleared);
-            }
-            println!("new /64: {}", new_v6);
-            let old_prefix = normalize_prefix(&old_display);
-            let new_prefix = normalize_prefix(&new_v6);
-            let prefix_accepted = match (old_prefix, new_prefix) {
-                (Some(op), Some(np)) => np != op,
-                _ => false,
-            };
-            if prefix_accepted {
-                println!("new /64 prefix accepted; re-send your message.");
-            } else if new_v6 != old_display {
-                println!("new address accepted; re-send your message.");
+    };
+
+    let mut failed_prefs: Vec<String> = Vec::new();
+    let mut failed_v4s: Vec<String> = Vec::new();
+    let mut attempt = 1usize;
+    let mut rc = 1i32;
+
+    loop {
+        util::trace(&format!("rotate: attempt {} start", attempt));
+        if attempt == 1 {
+            if client.mode != "none" {
+                if config.keep_client {
+                    println!(
+                        "Detected OpenCode ({}); keeping it running (--keep-client).",
+                        client.mode
+                    );
+                } else {
+                    opencode::save_opencode_client(&client);
+                    println!("Closing OpenCode ({}) before rotation...", client.mode);
+                    println!("Waiting for OpenCode to exit...");
+                    opencode::kill_opencode_processes(&client);
+                    println!("OpenCode closed.");
+                    util::trace("rotate: client closed");
+                }
             } else {
-                println!("Cloudflare returned the same /64 block; run the command again.");
-                exit_code = 1;
+                println!("No running OpenCode client detected; nothing to close or reopen.");
             }
         }
+
+        let mut old = String::new();
+        let mut old_v4 = String::new();
+        let mut new: String;
+        let mut new_v4: String;
+        let mut old_pref = String::new();
+        let mut new_pref = String::new();
+        let mut accepted = false;
+
+        loop {
+            if old.is_empty() {
+                util::trace("rotate: reading current egress IPv6/IPv4");
+                old = warp::get_public_v6(&scope);
+                old_v4 = warp::get_public_v4(&scope);
+                util::trace(&format!("rotate: old={} old_v4={}", old, old_v4));
+            }
+            println!("old /64: {}", if old.is_empty() { "?" } else { &old });
+            if !old_v4.is_empty() {
+                println!("old IPv4: {}", old_v4);
+            }
+            println!("-- rotating --");
+            warp::write_pause("zen-hop", 300);
+            new = warp::hop_once(&warp_bin, &scope, &failed_prefs, &old).unwrap_or_default();
+            warp::remove_pause();
+            util::trace(&format!("rotate: hop result={}", new));
+            new_v4 = warp::get_public_v4(&scope);
+            util::trace(&format!("rotate: new_v4={}", new_v4));
+            if new.is_empty() {
+                println!("-- rotation failed; WARP left connected, retrying --");
+                rc = 1;
+                old.clear();
+                if !have_probe {
+                    break;
+                }
+                util::sleep_ms(500);
+                continue;
+            }
+            old_pref = warp::ipv6_prefix(&old).unwrap_or_default();
+            new_pref = warp::ipv6_prefix(&new).unwrap_or_default();
+            if !old_pref.is_empty() && !new_pref.is_empty() && old_pref == new_pref {
+                println!("Cloudflare returned the same /64 block; retrying rotation...");
+                rc = 1;
+                old = new.clone();
+                old_v4 = new_v4.clone();
+                if !have_probe {
+                    break;
+                }
+                util::sleep_ms(200);
+                continue;
+            }
+            if !new_pref.is_empty() && failed_prefs.contains(&new_pref) {
+                println!("Cloudflare returned a previously rejected /64 block; rotating again...");
+                util::trace(&format!("rotate: skipping previously rejected prefix {}", new_pref));
+                rc = 1;
+                old = new.clone();
+                old_v4 = new_v4.clone();
+                if !have_probe {
+                    break;
+                }
+                util::sleep_ms(200);
+                continue;
+            }
+            if !config.force_ipv6 && !new_v4.is_empty() && failed_v4s.contains(&new_v4) {
+                println!(
+                    "Cloudflare returned a previously rejected IPv4 egress ({}); rotating again...",
+                    new_v4
+                );
+                util::trace(&format!("rotate: skipping previously rejected IPv4 {}", new_v4));
+                rc = 1;
+                old = new.clone();
+                old_v4 = new_v4.clone();
+                if !have_probe {
+                    break;
+                }
+                util::sleep_ms(200);
+                continue;
+            }
+            accepted = true;
+            break;
+        }
+
+        if !accepted {
+            if client.mode != "none" && !config.keep_client {
+                util::trace("rotate: reopening client after failed rotation");
+                let _ = open_client_for_user(&client, config, &remembered);
+            }
+            break;
+        }
+
+        opencode::clear_client_state();
+        println!("new /64: {}", new);
+        if !new_v4.is_empty() {
+            println!("new IPv4: {}", new_v4);
+        }
+        if !old_pref.is_empty() && !new_pref.is_empty() && old_pref != new_pref {
+            println!("new /64 prefix accepted.");
+        } else if new != old {
+            println!("new address accepted.");
+        }
+
+        if !have_probe {
+            if client.mode != "none" && !config.keep_client {
+                let _ = open_client_for_user(&client, config, &remembered);
+            }
+            rc = 0;
+            break;
+        }
+
+        let probe_exe = probe_bin.clone().unwrap_or_default();
+        let mut probe_ok = false;
+        let mut probe_retry = 0usize;
+        let mut last_status: String;
+        let mut last_detail: String;
+        loop {
+            println!(
+                "Waiting for OpenCode to reply to \"{}\" (headless probe, timeout {}s, force_ipv6={})...",
+                PROBE_MESSAGE,
+                config.probe_timeout as i64,
+                config.force_ipv6
+            );
+            let res = opencode::probe_opencode_once(
+                &probe_exe,
+                config.probe_timeout,
+                PROBE_MESSAGE,
+                config.force_ipv6,
+            );
+            last_status = res.status;
+            last_detail = res.detail;
+            if last_status == "success" {
+                probe_ok = true;
+                println!("OpenCode replied: {}", if last_detail.is_empty() { "ok" } else { &last_detail });
+                break;
+            }
+            if last_status == "limit" {
+                break;
+            }
+            if probe_retry < config.probe_retries {
+                probe_retry += 1;
+                println!(
+                    "Probe inconclusive ({}{}); retrying the same egress IP (retry {}/{})...",
+                    last_status,
+                    if last_detail.is_empty() { String::new() } else { format!(": {}", last_detail) },
+                    probe_retry,
+                    config.probe_retries
+                );
+                util::trace(&format!(
+                    "probe: non-limit retry {} status={} detail={}",
+                    probe_retry, last_status, last_detail
+                ));
+                util::sleep_ms(500);
+                continue;
+            }
+            break;
+        }
+
+        if probe_ok {
+            if client.mode != "none" && !config.keep_client {
+                if let Some(spawned_pid) = open_client_for_user(&client, config, &remembered) {
+                    if client.mode == "cli" && !remembered.id.is_empty() {
+                        println!("Reopened OpenCode session: {}", remembered.title);
+                        util::sleep_ms(300);
+                        match opencode::continue_tui_session(
+                            Some(spawned_pid),
+                            "",
+                            &config.continue_msg,
+                            &remembered.id,
+                            config.restore_timeout as u64,
+                        ) {
+                            Ok(()) => {
+                                println!(
+                                    "Sent \"{}\" in OpenCode session: {}",
+                                    config.continue_msg, remembered.title
+                                );
+                                rc = 0;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "Could not send \"{}\" in OpenCode session {}: {}",
+                                    config.continue_msg, remembered.title, e
+                                );
+                                util::trace(&format!("rotate: continue failed detail={}", e));
+                                rc = 1;
+                            }
+                        }
+                    } else {
+                        rc = 0;
+                    }
+                } else {
+                    eprintln!("Could not reopen OpenCode; start it manually or pass --keep-client.");
+                    rc = 1;
+                }
+            } else {
+                rc = 0;
+            }
+            break;
+        }
+
+        match last_status.as_str() {
+            "limit" => println!("OpenCode still reports the free-usage limit."),
+            "timeout" => println!("OpenCode did not reply within {}s.", config.probe_timeout as i64),
+            "empty" => println!("OpenCode returned no reply."),
+            _ => println!(
+                "OpenCode probe failed ({}).",
+                if last_detail.is_empty() { &last_status } else { &last_detail }
+            ),
+        }
+
+        if last_status != "limit" {
+            println!("Probe did not report the free-usage limit; not rotating the IP and not marking this /64 as exhausted.");
+            if client.mode != "none" && !config.keep_client {
+                let _ = open_client_for_user(&client, config, &remembered);
+            }
+            rc = 1;
+            break;
+        }
+
+        if !new_pref.is_empty() && !failed_prefs.contains(&new_pref) {
+            failed_prefs.push(new_pref.clone());
+            util::trace(&format!("rotate: remembered rejected prefix {}", new_pref));
+        }
+        if !new_v4.is_empty() && !failed_v4s.contains(&new_v4) {
+            failed_v4s.push(new_v4.clone());
+            util::trace(&format!("rotate: remembered rejected IPv4 {}", new_v4));
+        }
+        rc = 1;
+        if config.max_attempts > 0 && attempt >= config.max_attempts {
+            println!("Reached the maximum number of attempts ({}).", config.max_attempts);
+            if client.mode != "none" && !config.keep_client {
+                let _ = open_client_for_user(&client, config, &remembered);
+            }
+            break;
+        }
+        println!("Trying another WARP /64 block (attempt {})...", attempt + 1);
+        attempt += 1;
+        util::sleep_ms(300);
     }
 
-    if client_mode != "none" {
-        reopen_opencode_client(&client_mode, client_exe);
+    util::trace(&format!("rotate: done rc={} attempts={}", rc, attempt));
+    if rc == 0 {
+        println!("Done: OpenCode is responding.");
     }
-
-    let (warp_connected, _) = warp_status(&warp_bin);
-    if warp_connected {
+    if warp::warp_status_connected(&warp_bin) {
         println!("Cloudflare WARP is still connected.");
         println!("To turn it off later, run: opc-bypass disconnect");
         println!("Or click the ^ icon at the bottom-right of the taskbar (Show hidden icons), then open Cloudflare WARP there.");
     }
+    rc
+}
 
-    std::process::exit(exit_code);
+fn parse_args(args: &[String]) -> Result<Option<(String, Config)>, i32> {
+    let mut cmd = String::new();
+    let mut keep = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "install" | "--install" | "setup" | "--setup" => cmd = "install".to_string(),
+            "uninstall" | "--uninstall" => cmd = "uninstall".to_string(),
+            "disconnect" | "--disconnect" | "off" => cmd = "disconnect".to_string(),
+            "status" | "--status" => cmd = "status".to_string(),
+            "clear" | "--clear" | "clear-limit" => cmd = "clear".to_string(),
+            "rotate" => cmd = "rotate".to_string(),
+            "--keep-client" | "--no-kill" => keep = true,
+            "-h" | "--help" | "help" => {
+                usage();
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("opc-bypass {}", VERSION);
+                return Ok(None);
+            }
+            other => {
+                eprintln!("Unknown argument: {}", other);
+                usage();
+                return Err(2);
+            }
+        }
+    }
+    let config = Config::from_env(keep);
+    if cmd.is_empty() {
+        cmd = "rotate".to_string();
+    }
+    Ok(Some((cmd, config)))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let (cmd, config) = match parse_args(&args) {
+        Ok(None) => std::process::exit(0),
+        Ok(Some(parsed)) => parsed,
+        Err(code) => std::process::exit(code),
+    };
+    let code = match cmd.as_str() {
+        "rotate" => cmd_rotate(&config),
+        "status" => cmd_status(),
+        "clear" => cmd_clear(),
+        "disconnect" => cmd_disconnect(),
+        "install" => install(),
+        "uninstall" => uninstall(),
+        _ => 2,
+    };
+    std::process::exit(code);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opencode::classify_opencode_process;
+    use crate::warp::{ipv6_prefix, parse_ipv6_groups};
 
     #[test]
     fn desktop_wins_when_both_running() {
-        assert_eq!(decide_opencode_client_mode(true, true), "desktop");
-        assert_eq!(decide_opencode_client_mode(true, false), "desktop");
-        assert_eq!(decide_opencode_client_mode(false, true), "cli");
-        assert_eq!(decide_opencode_client_mode(false, false), "none");
+        assert_eq!(opencode::decide_opencode_client_mode(true, true), "desktop");
+        assert_eq!(opencode::decide_opencode_client_mode(true, false), "desktop");
+        assert_eq!(opencode::decide_opencode_client_mode(false, true), "cli");
+        assert_eq!(opencode::decide_opencode_client_mode(false, false), "none");
     }
 
     #[test]
@@ -1656,7 +945,8 @@ mod tests {
         assert_eq!(
             classify_opencode_process(
                 "opencode-cli.exe",
-                r"C:\Users\MK\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe"
+                r"C:\Users\MK\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe",
+                ""
             ),
             Some("cli")
         );
@@ -1666,13 +956,14 @@ mod tests {
     fn desktop_exe_classifies_as_desktop() {
         assert_eq!(
             classify_opencode_process(
-                "OpenCode.exe",
-                r"C:\Users\MK\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe"
+                "opencode-desktop.exe",
+                r"C:\Users\MK\AppData\Local\Programs\ai.opencode.desktop\opencode-desktop.exe",
+                ""
             ),
             Some("desktop")
         );
         assert_eq!(
-            classify_opencode_process("OpenCode.exe", r"C:\Tools\OpenCode.exe"),
+            classify_opencode_process("opencode-desktop.exe", r"C:\Tools\opencode-desktop.exe", ""),
             Some("desktop")
         );
     }
@@ -1682,12 +973,13 @@ mod tests {
         assert_eq!(
             classify_opencode_process(
                 "opencode.exe",
-                r"C:\Users\MK\.opencode\bin\opencode.exe"
+                r"C:\Users\MK\.opencode\bin\opencode.exe",
+                ""
             ),
             Some("cli")
         );
         assert_eq!(
-            classify_opencode_process("opencode.exe", r"C:\Tools\opencode.exe"),
+            classify_opencode_process("opencode.exe", r"C:\Tools\opencode.exe", ""),
             Some("cli")
         );
     }
@@ -1697,7 +989,20 @@ mod tests {
         assert_eq!(
             classify_opencode_process(
                 "opencode-pty.exe",
-                r"C:\Users\MK\.cache\opencode\bin\opencode-pty.exe"
+                r"C:\Users\MK\.cache\opencode\bin\opencode-pty.exe",
+                ""
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn probe_command_is_ignored() {
+        assert_eq!(
+            classify_opencode_process(
+                "opencode.exe",
+                r"C:\Tools\opencode.exe",
+                "opencode.exe run Chao --title opc-bypass probe --print-logs"
             ),
             None
         );
@@ -1719,5 +1024,43 @@ mod tests {
             normalize_path_entry("C:\\Tools\\bin"),
             normalize_path_entry("C:\\Tools\\other")
         );
+    }
+
+    #[test]
+    fn ipv6_prefix_extracts_first_64_bits() {
+        assert_eq!(
+            ipv6_prefix("2a09:bac5:d46c:18be::277:99"),
+            Some("2a09:bac5:d46c:18be".to_string())
+        );
+        assert_eq!(ipv6_prefix("2606:4700:1108:a1b2:1:2:3:4"), Some("2606:4700:1108:a1b2".to_string()));
+        assert_eq!(parse_ipv6_groups("::1"), Some([0, 0, 0, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn limit_key_matcher_covers_variants() {
+        assert!(util::limit_key_matches("free-limit"));
+        assert!(util::limit_key_matches("rate_limit_v2"));
+        assert!(util::limit_key_matches("go-upsell"));
+        assert!(util::limit_key_matches("quota.exceeded"));
+        assert!(!util::limit_key_matches("session_title"));
+    }
+
+    #[test]
+    fn fail_notice_matcher_cases() {
+        assert!(!util::fail_line("Free usage exceeded, subscribe to Go [retrying in 30s attempt #1]").is_empty());
+        assert!(!util::fail_line("AI_RetryError: Too Many Requests").is_empty());
+        assert!(util::fail_line("Hello, how can I help you?").is_empty());
+    }
+
+    #[test]
+    fn tasklist_csv_pid_match_is_exact() {
+        let out = "\"opencode-desktop.exe\",\"1372\",\"Console\",\"1\",\"12,345 K\"\r\n";
+        assert!(opencode::parse_tasklist_csv_has_pid(out, 1372));
+        assert!(!opencode::parse_tasklist_csv_has_pid(out, 137));
+        assert!(!opencode::parse_tasklist_csv_has_pid(out, 12));
+        assert!(!opencode::parse_tasklist_csv_has_pid(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            1372
+        ));
     }
 }

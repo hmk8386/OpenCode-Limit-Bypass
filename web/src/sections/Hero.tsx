@@ -13,8 +13,8 @@ export function Hero() {
           </h1>
           <p className="hero-sub">
             opc-bypass rotates the Cloudflare WARP IPv6 prefix OpenCode sees, clears the
-            client&apos;s local free-limit rows, and reopens your client. Native Rust,
-            built for Windows.
+            client&apos;s local free-limit rows, probes for a real reply, and reopens your
+            remembered session. Native Rust, built for Windows.
           </p>
           <div className="hero-actions">
             <a className="button" href="#install">

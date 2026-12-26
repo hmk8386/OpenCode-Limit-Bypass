@@ -11,8 +11,11 @@ const sourceCode = `cargo build --release
 .\\target\\release\\opc-bypass.exe install`;
 
 const commands = [
-  { command: "opc-bypass", description: "Rotate now" },
+  { command: "opc-bypass", description: "Rotate, probe, and resume the session" },
+  { command: "opc-bypass status", description: "Show WARP, egress IP, /64, and limit keys" },
+  { command: "opc-bypass clear", description: "Only clear client-side limit state" },
   { command: "opc-bypass disconnect", description: "Turn WARP off" },
+  { command: "opc-bypass --keep-client", description: "Rotate without closing OpenCode" },
   { command: "opc-bypass --help", description: "Show usage" },
   { command: "opc-bypass uninstall", description: "Remove the install and PATH entry" },
 ];

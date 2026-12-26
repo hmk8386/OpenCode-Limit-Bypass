@@ -144,11 +144,11 @@ function Find-OpencodeCli {
 
 function Find-OpencodeDesktop {
     $candidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\OpenCode.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\OpenCode\OpenCode.exe"),
-        (Join-Path $env:LOCALAPPDATA "OpenCode\OpenCode.exe"),
-        "C:\Program Files\OpenCode\OpenCode.exe",
-        "C:\Program Files\ai.opencode.desktop\OpenCode.exe"
+        (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\opencode-desktop.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\OpenCode\opencode-desktop.exe"),
+        (Join-Path $env:LOCALAPPDATA "OpenCode\opencode-desktop.exe"),
+        "C:\Program Files\OpenCode\opencode-desktop.exe",
+        "C:\Program Files\ai.opencode.desktop\opencode-desktop.exe"
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) { return $c }

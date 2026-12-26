@@ -7,11 +7,12 @@ type Note = {
 
 const notes: Note[] = [
   {
-    title: "A new /64 is not guaranteed",
+    title: "A new /64 is not guaranteed on every hop",
     body: (
       <>
-        Cloudflare can return the same block. The tool reports it and exits with an
-        error. Run <code>opc-bypass</code> again.
+        Cloudflare can return the same block, or a block that still hits the free-usage
+        limit. The tool keeps rotating, skipping rejected /64 prefixes, until a headless
+        probe gets a reply. Set <code>OUC_MAX_ATTEMPTS</code> to cap the attempts.
       </>
     ),
   },
@@ -32,8 +33,9 @@ const notes: Note[] = [
     title: "Local state only",
     body: (
       <>
-        The database change is limited to five known keys in <code>drafts.sqlite</code>.
-        It does not alter OpenCode&apos;s servers or your account.
+        Known limit keys are removed from <code>drafts.sqlite</code>, <code>kv.json</code>,
+        and the <code>kv</code> table. It does not alter OpenCode&apos;s servers or your
+        account.
       </>
     ),
   },

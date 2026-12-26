@@ -50,7 +50,7 @@ export function SiteFooter() {
 
         <div className="footer-bottom">
           <span>MIT licensed</span>
-          <span>Version 2.0.0</span>
+          <span>Version 2.1.0</span>
           <span>Not affiliated with OpenCode or Cloudflare</span>
         </div>
       </div>

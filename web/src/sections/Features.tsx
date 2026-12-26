@@ -28,8 +28,9 @@ export function Features() {
           <article className="feature feature-wide">
             <h3>Knows which OpenCode is running</h3>
             <p>
-              Desktop, CLI, or both. Desktop wins when both are open, so the tool closes
-              and reopens the client you are actually using.
+              Desktop, CLI, or both. Desktop wins when both are open. Before closing the
+              CLI, it remembers the newest session from OpenCode&apos;s database and
+              reopens that exact session afterward.
             </p>
             <div className="detect" role="group" aria-label="Client detection precedence">
               <div className="detect-row">
@@ -48,13 +49,14 @@ export function Features() {
           </article>
 
           <article className="feature feature-narrow">
-            <h3>A narrow database change</h3>
+            <h3>A narrow local state change</h3>
             <p>
-              It removes five known keys from the client&apos;s local SQLite store. No
-              table wipes, no schema changes, no account changes.
+              It removes five known keys from <code>drafts.sqlite</code>, plus matching
+              limit keys from <code>kv.json</code> and the <code>kv</code> table. No table
+              wipes, no schema changes, no account changes.
             </p>
             <div className="key-block">
-              <p className="key-file">drafts.sqlite</p>
+              <p className="key-file">drafts.sqlite, kv.json, kv</p>
               <div className="key-list">
                 {lockoutKeys.map((key) => (
                   <code key={key}>{key}</code>
@@ -86,18 +88,18 @@ export function Features() {
           </article>
 
           <article className="feature feature-wide">
-            <h3>Retries before it quits</h3>
+            <h3>Probes before it accepts</h3>
             <p>
               Cloudflare does not always hand over a new block on the first try. The
-              rotation escalates, then verifies the result before it touches the lockout
-              rows.
+              rotation escalates, skips rejected /64 prefixes, and probes OpenCode with a
+              real message. Only a free-usage limit notice triggers another hop.
             </p>
             <div className="retry-track" role="group" aria-label="Rotation fallback sequence">
               <span className="retry-node">3 key rotations</span>
               <ArrowRightIcon className="retry-arrow" />
               <span className="retry-node">registration reset</span>
               <ArrowRightIcon className="retry-arrow" />
-              <span className="retry-node">verify /64</span>
+              <span className="retry-node">headless probe</span>
             </div>
           </article>
         </div>

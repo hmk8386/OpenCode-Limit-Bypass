@@ -18,8 +18,8 @@ export function Overview() {
             </p>
             <p>
               opc-bypass handles both. It clears the known free-limit rows in the
-              client&apos;s local SQLite store, rotates the WARP /64 block, and restarts
-              OpenCode so you can pick up where you left off.
+              client&apos;s local state, rotates the WARP /64 block, probes OpenCode for a
+              reply, and reopens your session so you can pick up where you left off.
             </p>
           </div>
         </div>
@@ -52,7 +52,8 @@ export function Overview() {
           </div>
         </div>
         <p className="diff-note">
-          The database change is limited to five known keys. Nothing else is touched.
+          Local state changes are limited to known limit keys in <code>kv.json</code>,
+          the <code>kv</code> table, and <code>drafts.sqlite</code>. Nothing else is touched.
         </p>
       </div>
     </section>
